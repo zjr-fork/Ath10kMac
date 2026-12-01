@@ -64,6 +64,14 @@ inline void htcWriteLE16(UInt8 *p, UInt16 value)
     p[1] = static_cast<UInt8>((value >> 8) & 0xffu);
 }
 
+inline bool htcWriteFrameLength(UInt8 *frame, UInt32 frameBytes)
+{
+    if(!frame || frameBytes<kHTCHeaderBytes ||
+       frameBytes-kHTCHeaderBytes>0xffffu)return false;
+    htcWriteLE16(frame+2,static_cast<UInt16>(frameBytes-kHTCHeaderBytes));
+    return true;
+}
+
 inline void htcWriteLE32(UInt8 *p, UInt32 value)
 {
     p[0] = static_cast<UInt8>(value & 0xffu);
