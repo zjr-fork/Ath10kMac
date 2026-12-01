@@ -147,7 +147,7 @@ sh scripts/install-watch.sh
 ~/Library/Logs/Ath10kMac/watch.log
 ```
 
-监听器每 15 秒记录一次默认网关连通性、外网探测结果及关键 Ath10kMac IORegistry 计数；持续采集 Ath10kMac 内核日志，并定期记录驱动加载状态。连续两个采样周期检测到网关不可达，或外网探测与 DNS 同时失败时，会在日志中追加完整故障现场，包括 IORegistry、网络接口、路由表、系统网络状态及最近 5 分钟的 Ath10kMac 内核日志。网络恢复时也会记录恢复现场。
+监听器每 15 秒记录一次默认网关连通性、外网探测结果及关键 Ath10kMac IORegistry 计数；每个采样周期补采最近 20 秒的 Ath10kMac 内核日志（窗口有 5 秒重叠以避免漏记），并定期记录驱动加载状态。连续两个采样周期检测到网关不可达，或外网探测与 DNS 同时失败时，会在日志中追加完整故障现场，包括 IORegistry、网络接口、路由表、系统网络状态及最近 5 分钟的 Ath10kMac 内核日志。网络恢复时也会记录恢复现场。
 
 日志按约 20 MiB 轮转，保留最近几个文件。发生故障后，请把整个目录打包或至少提供 `watch.log` 及其轮转文件：
 
@@ -345,7 +345,7 @@ Logs are stored at:
 ~/Library/Logs/Ath10kMac/watch.log
 ```
 
-Every 15 seconds the watcher records default-gateway reachability, an external connectivity probe, and key Ath10kMac IORegistry counters. It continuously captures Ath10kMac kernel messages and periodically records driver load state. After two consecutive samples with an unreachable gateway, or simultaneous failure of the external probe and DNS lookup, it appends a detailed failure snapshot containing IORegistry state, interfaces, routes, system network state, and the last five minutes of Ath10kMac kernel messages. Recovery is recorded as well.
+Every 15 seconds the watcher records default-gateway reachability, an external connectivity probe, and key Ath10kMac IORegistry counters. It queries the previous 20 seconds of Ath10kMac kernel messages on each sampling cycle (with a five-second overlap to avoid gaps) and periodically records driver load state. After two consecutive samples with an unreachable gateway, or simultaneous failure of the external probe and DNS lookup, it appends a detailed failure snapshot containing IORegistry state, interfaces, routes, system network state, and the last five minutes of Ath10kMac kernel messages. Recovery is recorded as well.
 
 Logs rotate at approximately 20 MiB and retain several previous files. After a failure, send the contents of:
 
