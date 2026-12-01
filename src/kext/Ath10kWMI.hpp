@@ -221,6 +221,7 @@ inline const char *buildWMIInit(UInt8 *f, UInt32 capacity, const WMIBootstrapSta
     if(count>kWMIHostMemoryMax || count!=boot.memoryRequests || count!=boot.hostMemoryCount || (count && !chunks) || (!count && !boot.memoryArrayEmpty))return "wmi-init-memory-requests-unsupported";
     const UInt32 frameBytes=kWMIInitFrameBytes+20*count;
     if(capacity<frameBytes)return "wmi-init-capacity";
+    if(frameBytes<kHTCHeaderBytes || frameBytes-kHTCHeaderBytes>0xffffu)return "wmi-init-frame-length";
     for(UInt32 i=0;i<count;++i){
         if(chunks[i].id!=boot.hostMemory[i].id || !chunks[i].address || (chunks[i].address&3) ||
            chunks[i].bytes!=hostMemoryRequestBytes(boot.hostMemory[i]) || UInt64(chunks[i].address)+chunks[i].bytes>0x100000000ULL)return "wmi-init-memory-chunk-invalid";
@@ -231,7 +232,7 @@ inline const char *buildWMIInit(UInt8 *f, UInt32 capacity, const WMIBootstrapSta
         return "wmi-init-resources-invalid";
     htcZero(f, frameBytes);
     f[0] = endpoint; f[1] = 1; // NEED_CREDIT_UPDATE, endpoint sequence zero.
-    htcWriteLE16(f+2, frameBytes-8);
+    if(!htcWriteFrameLength(f,frameBytes))return "wmi-init-frame-length";
     htcWriteLE32(f+8, 1); // WMI_TLV_INIT_CMDID
     htcWriteLE16(f+12,28); htcWriteLE16(f+14,74);
     for (UInt32 i=0;i<6;++i) htcWriteLE32(f+16+4*i,kWMIHostABI[i]);
@@ -335,13 +336,14 @@ static constexpr UInt32 kWMIScanChannelsFrameBytes=24+28*kWMIScanChannelCount;
 // its own channel list and decides the channels actually visited.
 inline bool buildWMIScanChannels(UInt8 *f, UInt32 capacity, UInt8 endpoint,const RegulatoryPolicy *policy=nullptr) {
     const UInt32 count=regulatoryScanCount(policy),frameBytes=24+28*count;
-    if (!f || !count || capacity<frameBytes || !endpoint || endpoint==255) return false;
+    if (!f || !count || count>0xffffu/28u || capacity<frameBytes || !endpoint || endpoint==255) return false;
     htcZero(f,frameBytes);
     f[0]=endpoint;f[1]=1;f[5]=8;
-    htcWriteLE16(f+2,frameBytes-8);htcWriteLE32(f+8,0x3003);
+    if(!htcWriteFrameLength(f,frameBytes))return false;
+    htcWriteLE32(f+8,0x3003);
     htcWriteLE16(f+12,4);htcWriteLE16(f+14,79);
     htcWriteLE32(f+16,count);
-    htcWriteLE16(f+20,28*count);htcWriteLE16(f+22,18);
+    htcWriteLE16(f+20,static_cast<UInt16>(28u*count));htcWriteLE16(f+22,18);
     UInt32 slot=0;
     for(UInt32 i=0;i<kWMIScanChannelCount;++i){
         if(policy && !regulatoryScanChannel(*policy,wmiScanChannel(i)))continue;
@@ -387,10 +389,11 @@ inline bool buildWMIStopScan(UInt8 *f,UInt32 capacity,UInt8 endpoint,UInt32 id,U
 }
 inline bool buildWMIScan(UInt8 *f, UInt32 capacity, UInt8 endpoint,UInt32 id=kWMIScanId,bool connected=false,const RegulatoryPolicy *policy=nullptr,bool fast=false) {
     const UInt32 count=regulatoryScanCountForMode(policy,fast),frameBytes=140+4*count;
-    if (!f || !count || capacity<frameBytes || !endpoint || endpoint==255) return false;
+    if (!f || !count || count>0xffffu/4u || capacity<frameBytes || !endpoint || endpoint==255) return false;
     htcZero(f,frameBytes);
     f[0]=endpoint;f[1]=1;f[5]=9;
-    htcWriteLE16(f+2,frameBytes-8);htcWriteLE32(f+8,0x3001);
+    if(!htcWriteFrameLength(f,frameBytes))return false;
+    htcWriteLE32(f+8,0x3001);
     htcWriteLE16(f+12,100);htcWriteLE16(f+14,77);
     // Fixed common: IDs, VDEV, priority, event mask, dwell/rest/probe times,
     // bounded firmware scan time, PASSIVE | CHAN_STAT_EVENT plus TLV filter inversion.
@@ -399,7 +402,7 @@ inline bool buildWMIScan(UInt8 *f, UInt32 capacity, UInt8 endpoint,UInt32 id=kWM
     for(UInt32 i=0;i<15;++i)htcWriteLE32(f+16+4*i,common[i]);
     htcWriteLE32(f+80,count); // num_channels; burst_duration at 76 remains zero.
     htcWriteLE32(f+84,1); // num_bssids; num_ssids, IE length, probes and MAC/mask zero.
-    htcWriteLE16(f+116,4*count);htcWriteLE16(f+118,16);
+    htcWriteLE16(f+116,static_cast<UInt16>(4u*count));htcWriteLE16(f+118,16);
     UInt32 slot=0;for(UInt32 i=0;i<kWMIScanChannelCount;++i)
         if(regulatoryScanChannelForMode(policy,wmiScanChannel(i),fast))htcWriteLE32(f+120+4*slot++,wmiScanFrequency(i));
     const UInt32 tail=120+4*count;
