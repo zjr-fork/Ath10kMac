@@ -55,6 +55,7 @@ write_log "Ath10kMac watcher started; interval=${INTERVAL}s; log=$LOG_FILE"
 bad_count=0
 failure_active=0
 iteration=0
+dns_last_ok=unknown
 while :; do
     rotate_log
     iteration=$((iteration + 1))
@@ -62,16 +63,15 @@ while :; do
     if [ -n "$gateway" ] && probe "$gateway"; then gateway_ok=1; else gateway_ok=0; fi
     if probe 1.1.1.1; then internet_ok=1; else internet_ok=0; fi
 
-    dns_ok="not-checked"
     if [ $((iteration % 4)) -eq 1 ]; then
         if dscacheutil -q host -a name apple.com 2>/dev/null | grep -q 'ip_address:'; then
-            dns_ok=1
+            dns_last_ok=1
         else
-            dns_ok=0
+            dns_last_ok=0
         fi
     fi
 
-    if [ "$gateway_ok" -eq 0 ] || { [ "$internet_ok" -eq 0 ] && [ "$dns_ok" = "0" ]; }; then
+    if [ "$gateway_ok" -eq 0 ] || { [ "$internet_ok" -eq 0 ] && [ "$dns_last_ok" = "0" ]; }; then
         bad_count=$((bad_count + 1))
     else
         bad_count=0
@@ -85,7 +85,7 @@ while :; do
 
     {
         printf '[%s] SAMPLE gateway=%s gateway_ok=%s internet_ping_ok=%s dns_ok=%s bad_streak=%s\n' \
-          "$(stamp)" "${gateway:-none}" "$gateway_ok" "$internet_ok" "$dns_ok" "$bad_count"
+          "$(stamp)" "${gateway:-none}" "$gateway_ok" "$internet_ok" "$dns_last_ok" "$bad_count"
         ioreg -r -c Ath10kPCIDevice -l -w 0 2>/dev/null | \
           grep -E '"Ath10k(DriverVersion|WMIRuntimeActive|WMIRuntimeStatus|WMIRuntimePollCount|WMIRuntimeRxCount|HTTRxDoneTimeouts|HTTRxCompletionNotDone|HTTRxCompletionWaits|HTTRxDoneConsecutiveWaits|HTTRxPendingMPDUs|RuntimeIRQWorkers|DataTx|DataRx|RuntimeWorker|RxWorker|RxReserve|RxDelivery|Power|PCIe)' || true
     } >> "$LOG_FILE"
