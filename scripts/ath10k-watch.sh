@@ -60,7 +60,7 @@ write_log "Ath10kMac watcher started; interval=${INTERVAL}s; log=$LOG_FILE"
 # Preserve the driver's kernel log stream between periodic snapshots.
 log stream --style compact --level debug \
   --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"' \
-  >> "$LOG_FILE" 2>&1
+  >> "$LOG_FILE" 2>&1 &
 KLOG_PID=$!
 
 bad_count=0
