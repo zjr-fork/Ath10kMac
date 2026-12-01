@@ -335,8 +335,10 @@ static constexpr UInt32 kWMIScanChannelsFrameBytes=24+28*kWMIScanChannelCount;
 // so a later manual START_SCAN can include DFS channels; each START_SCAN carries
 // its own channel list and decides the channels actually visited.
 inline bool buildWMIScanChannels(UInt8 *f, UInt32 capacity, UInt8 endpoint,const RegulatoryPolicy *policy=nullptr) {
-    const UInt32 count=regulatoryScanCount(policy),frameBytes=24+28*count;
-    if (!f || !count || count>0xffffu/28u || capacity<frameBytes || !endpoint || endpoint==255) return false;
+    const UInt32 count=regulatoryScanCount(policy);
+    if(!f || !count || count>(0xffffu+kHTCHeaderBytes-24u)/28u || !endpoint || endpoint==255)return false;
+    const UInt32 frameBytes=24u+28u*count;
+    if(capacity<frameBytes)return false;
     htcZero(f,frameBytes);
     f[0]=endpoint;f[1]=1;f[5]=8;
     if(!htcWriteFrameLength(f,frameBytes))return false;
@@ -388,8 +390,10 @@ inline bool buildWMIStopScan(UInt8 *f,UInt32 capacity,UInt8 endpoint,UInt32 id,U
     return true;
 }
 inline bool buildWMIScan(UInt8 *f, UInt32 capacity, UInt8 endpoint,UInt32 id=kWMIScanId,bool connected=false,const RegulatoryPolicy *policy=nullptr,bool fast=false) {
-    const UInt32 count=regulatoryScanCountForMode(policy,fast),frameBytes=140+4*count;
-    if (!f || !count || count>0xffffu/4u || capacity<frameBytes || !endpoint || endpoint==255) return false;
+    const UInt32 count=regulatoryScanCountForMode(policy,fast);
+    if(!f || !count || count>(0xffffu+kHTCHeaderBytes-140u)/4u || !endpoint || endpoint==255)return false;
+    const UInt32 frameBytes=140u+4u*count;
+    if(capacity<frameBytes)return false;
     htcZero(f,frameBytes);
     f[0]=endpoint;f[1]=1;f[5]=9;
     if(!htcWriteFrameLength(f,frameBytes))return false;
