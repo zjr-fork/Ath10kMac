@@ -32,7 +32,9 @@ IOReturn Ath10kPCIDevice::getHardwareAddress(IOEthernetAddress *address)
 UInt32 Ath10kPCIDevice::getFeatures() const
 {
     // Tags stay in the Ethernet frame. Ask macOS for software VLAN handling.
-    return (IOEthernetController::getFeatures()&~kIONetworkFeatureHardwareVlan)|kIONetworkFeatureSoftwareVlan;
+    const UInt32 hardwareVlan=static_cast<UInt32>(kIONetworkFeatureHardwareVlan);
+    const UInt32 softwareVlan=static_cast<UInt32>(kIONetworkFeatureSoftwareVlan);
+    return (static_cast<UInt32>(IOEthernetController::getFeatures())&~hardwareVlan)|softwareVlan;
 }
 IOReturn Ath10kPCIDevice::selectMedium(const IONetworkMedium *medium)
 {
