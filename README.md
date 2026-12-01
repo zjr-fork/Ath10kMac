@@ -131,6 +131,44 @@ make app
 
 OpenCore 配置因系统而异。请保留现有 kext 顺序、现有 `Kernel -> Add` bundle 路径及其他必需的 kext；本 README 不提供通用 EFI 或 config.plist。
 
+### 自动运行的故障监听器（新增）
+
+项目提供一个独立的用户态诊断监听器。安装一次后，它会在当前 macOS 用户每次登录时自动启动，不需要保持 Ath10k Connectivity 应用打开，也不需要给监听器授予管理员权限。
+
+在仓库目录运行：
+
+```sh
+sh scripts/install-watch.sh
+```
+
+日志固定保存在：
+
+```
+~/Library/Logs/Ath10kMac/watch.log
+```
+
+监听器每 15 秒记录一次默认网关连通性、外网探测结果及关键 Ath10kMac IORegistry 计数；持续采集 Ath10kMac 内核日志，并定期记录驱动加载状态。连续两个采样周期检测到网关不可达，或外网探测与 DNS 同时失败时，会在日志中追加完整故障现场，包括 IORegistry、网络接口、路由表、系统网络状态及最近 5 分钟的 Ath10kMac 内核日志。网络恢复时也会记录恢复现场。
+
+日志按约 20 MiB 轮转，保留最近几个文件。发生故障后，请把整个目录打包或至少提供 `watch.log` 及其轮转文件：
+
+```
+~/Library/Logs/Ath10kMac/
+```
+
+可用以下命令查看实时日志：
+
+```sh
+tail -f ~/Library/Logs/Ath10kMac/watch.log
+```
+
+卸载自动监听（保留已有日志）：
+
+```sh
+sh scripts/uninstall-watch.sh
+```
+
+监听器只读取状态，不会修改网络配置，也不会自动重启驱动。网络探测使用默认网关、`1.1.1.1` 和 `apple.com` DNS 查询；如果网络环境屏蔽 ICMP，可能出现探测误报，届时可结合日志中的接口和驱动状态判断。日志可能包含 SSID、BSSID、MAC 地址、IP 地址及网络拓扑信息，发送前请先检查并脱敏。该 LaunchAgent 在用户登录后启动，而不是 FileVault 登录前或无人登录的系统启动阶段。
+
 ### 报告测试或问题
 
 欢迎来自其他机器——尤其是 QCA9377 系统——的报告。请包含：
@@ -290,6 +328,44 @@ Firmware preparation and kext symbol checks run as part of the build. Outputs:
 4. Confirm the kext is loaded, use Ath10k Connectivity to scan and connect, and verify real traffic before considering changes to the built-in EFI.
 
 OpenCore configurations vary by system. Keep your existing kext order, existing `Kernel -> Add` bundle paths, and other required kexts; this README does not provide a generic EFI or config.plist.
+
+### Automatic Failure Watcher (New)
+
+The project includes a separate user-space diagnostics watcher. Install it once and it will start automatically whenever this macOS user logs in. Ath10k Connectivity does not need to remain open, and the watcher does not require administrator privileges.
+
+From the repository directory, run:
+
+```sh
+sh scripts/install-watch.sh
+```
+
+Logs are stored at:
+
+```
+~/Library/Logs/Ath10kMac/watch.log
+```
+
+Every 15 seconds the watcher records default-gateway reachability, an external connectivity probe, and key Ath10kMac IORegistry counters. It continuously captures Ath10kMac kernel messages and periodically records driver load state. After two consecutive samples with an unreachable gateway, or simultaneous failure of the external probe and DNS lookup, it appends a detailed failure snapshot containing IORegistry state, interfaces, routes, system network state, and the last five minutes of Ath10kMac kernel messages. Recovery is recorded as well.
+
+Logs rotate at approximately 20 MiB and retain several previous files. After a failure, send the contents of:
+
+```
+~/Library/Logs/Ath10kMac/
+```
+
+To follow the log live:
+
+```sh
+tail -f ~/Library/Logs/Ath10kMac/watch.log
+```
+
+To disable automatic monitoring while keeping existing logs:
+
+```sh
+sh scripts/uninstall-watch.sh
+```
+
+The watcher is read-only: it does not change network settings or restart the driver. Probes use the default gateway, `1.1.1.1`, and a DNS lookup for `apple.com`; networks that block ICMP may cause false positives, so correlate probe results with interface and driver state. Logs may contain SSIDs, BSSIDs, MAC/IP addresses, and network topology; review and redact them before sharing. The LaunchAgent starts after this user logs in, not before FileVault login or during a headless system boot.
 
 ### Reporting Test Results or Issues
 
