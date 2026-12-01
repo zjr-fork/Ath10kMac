@@ -58,9 +58,9 @@ trap cleanup EXIT INT TERM
 
 write_log "Ath10kMac watcher started; interval=${INTERVAL}s; log=$LOG_FILE"
 # Preserve the driver's kernel log stream between periodic snapshots.
-(log stream --style compact --level debug \
-  --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"' 2>&1 \
-  | while IFS= read -r line; do printf '[kernel] %s\n' "$line" >> "$LOG_FILE"; done) &
+log stream --style compact --level debug \
+  --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"' \
+  >> "$LOG_FILE" 2>&1
 KLOG_PID=$!
 
 bad_count=0
