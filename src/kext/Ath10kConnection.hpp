@@ -361,11 +361,13 @@ inline void negotiateHighThroughput(ConnectionState &s){
     if(!s.htRateCount)return;
     s.htEnabled=true;
     const UInt8 offset=a.htOp[1]&3;
-    const int secondary=static_cast<int>(s.operatingChannel)+(offset==1?4:-4);
+    const UInt32 primary=s.operatingChannel;
+    const UInt32 secondary=offset==1?(primary<=251?primary+4:0):(primary>=4?primary-4:0);
+    const UInt32 center=(primary<=255 && secondary<=255)?(primary+secondary)/2:0;
     if(ATH10K_MAX_WIDTH>=40 && (apHT&2) && (a.htOp[1]&4) && (offset==1 || offset==3) &&
-       secondary>0 && channelDefinitionAllowed(s.operatingChannel,
-           static_cast<UInt32>((static_cast<int>(s.operatingChannel)+secondary)/2),40,s.regulatory.stationDFS)){
-        s.width=40;s.centerChannel=static_cast<UInt8>((s.operatingChannel+secondary)/2);}
+       primary<=255 && secondary>0 && secondary<=255 &&
+       channelDefinitionAllowed(primary,center,40,s.regulatory.stationDFS)){
+        s.width=40;s.centerChannel=static_cast<UInt8>(center);}
     // Disabled SMPS is essential: zero CapInfo incorrectly advertises static SMPS.
     s.localHT=12|(ATH10K_MAX_WIDTH>=40?2:0);
     if(s.firmwareHT&2)s.localHT|=0x20;
@@ -395,7 +397,8 @@ inline void negotiateHighThroughput(ConnectionState &s){
         // Only explicitly allowed contiguous four-channel segments are used.
         const UInt32 c=primary80;bool valid=c>=6;
         bool primary=false;for(int delta=-6;delta<=6;delta+=4){const int ch=static_cast<int>(c)+delta;
-            if(ch<=14 || !wmiScanChannelAllowed(static_cast<UInt32>(ch)) || (!s.regulatory.stationDFS && channelNeedsDFS(ch)))valid=false;
+            if(ch<=14 || !wmiScanChannelAllowed(static_cast<UInt32>(ch)) ||
+               (!s.regulatory.stationDFS && channelNeedsDFS(static_cast<UInt32>(ch))))valid=false;
             if(ch==static_cast<int>(s.operatingChannel))primary=true;}
         if(valid && primary && channelDefinitionAllowed(s.operatingChannel,c,80,s.regulatory.stationDFS)){vhtWidth=80;vhtCenter=static_cast<UInt8>(c);}
     }
@@ -403,8 +406,8 @@ inline void negotiateHighThroughput(ConnectionState &s){
     for(UInt32 n=0;n<streams;++n){
         // VHT20 MCS9 is invalid at 1/2SS; 40/80MHz support MCS0..9.
         // Capability covers future allowed widths; applied VHT20 rates are capped separately.
-        const UInt16 mcs=ATH10K_MAX_WIDTH==20?1:2;
-        localMap=static_cast<UInt16>((localMap&~(3u<<(2*n)))|(mcs<<(2*n)));}
+        const UInt32 mcs=ATH10K_MAX_WIDTH==20?1u:2u;
+        localMap=static_cast<UInt16>((UInt32(localMap)&~(3u<<(2*n)))|(mcs<<(2*n)));}
     s.vhtRxMap=intersectVHTMap(localMap,tx);s.vhtTxMap=intersectVHTMap(localMap,rx);
     const UInt16 commonMap=intersectVHTMap(s.vhtRxMap,s.vhtTxMap);
     s.phyReason="vht-basic-mcs-not-supported";
@@ -505,7 +508,7 @@ inline UInt32 buildAPProbe(UInt8 *f,UInt32 capacity,ConnectionState &s){
     if(!f || capacity<128 || s.ssidLength>32 || !s.ap.rateCount || s.ap.rateCount>32)return 0;
     htcZero(f,128);htcWriteLE16(f,0x40);
     for(UInt32 i=0;i<6;++i){f[4+i]=s.bssid[i];f[10+i]=s.local[i];f[16+i]=s.bssid[i];}
-    htcWriteLE16(f+22,(s.sequence++&0xfff)<<4);f[24]=0;f[25]=s.ssidLength;
+    htcWriteLE16(f+22,static_cast<UInt16>((UInt32(s.sequence++)&0x0fffu)<<4));f[24]=0;f[25]=s.ssidLength;
     UInt32 n=26;for(UInt32 i=0;i<s.ssidLength;++i)f[n++]=s.ssid[i];
     const UInt8 count=s.ap.rateCount<8?s.ap.rateCount:8;f[n++]=1;f[n++]=count;
     for(UInt32 i=0;i<count;++i)f[n++]=s.ap.rates[i];
@@ -524,7 +527,8 @@ inline UInt32 buildRadioMaintenance(UInt8 *f,UInt32 capacity,UInt8 endpoint,cons
     }else if(r.step==6 || r.step==10){n=24;cmd=0x9001;connTLV(f+12,108,8);htcWriteLE32(f+20,r.step==6 && r.targetPS?1:0);
     }else if(r.step==7){cmd=0x4003;connTLV(f+12,82,12);htcWriteLE32(f+20,s.operatingChannel<=14?3:4);htcWriteLE32(f+24,r.targetPower);
     }else {n=20;cmd=0x1d001;connTLV(f+12,149,4);htcWriteLE32(f+16,radioCookie(s));}
-    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,n-8);htcWriteLE32(f+8,cmd);return n;
+    if(!htcWriteFrameLength(f,n))return 0;
+    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE32(f+8,cmd);return n;
 }
 inline const char *selectOpenBSS(ConnectionState &s,const WMIBSSCache &cache) {
     for(UInt32 i=0;i<cache.count;++i){
@@ -652,7 +656,8 @@ inline UInt32 buildConnectionWMI(UInt8 *f,UInt32 capacity,UInt8 endpoint,const C
         cmd=0x1d001;bytes=20;connTLV(f+12,149,4);htcWriteLE32(p,0xa7100047);break;
     default:return 0;
     }
-    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,static_cast<UInt16>(bytes-8));htcWriteLE32(f+8,cmd);
+    if(!htcWriteFrameLength(f,bytes))return 0;
+    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE32(f+8,cmd);
     return bytes;
 }
 inline APConfig desiredAPConfig(const ConnectionState &s){
@@ -690,7 +695,8 @@ inline UInt32 buildStatsRequest(UInt8 *f,UInt32 capacity,UInt8 endpoint,const Co
     if(s.stats.step==1){connTLV(f+12,143,20);htcWriteLE32(f+16,1u|4u|8u);
         for(UInt32 i=0;i<6;++i)f[24+i]=s.bssid[i];}
     else {connTLV(f+12,149,4);htcWriteLE32(f+16,statsCookie(s));}
-    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,n-8);htcWriteLE32(f+8,s.stats.step==1?0x16001:0x1d001);return n;
+    if(!htcWriteFrameLength(f,n))return 0;
+    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE32(f+8,s.stats.step==1?0x16001:0x1d001);return n;
 }
 inline UInt32 buildAPMaintenance(UInt8 *f,UInt32 capacity,UInt8 endpoint,const ConnectionState &s){
     const auto &m=s.maintenance;const auto &t=m.target;
@@ -710,7 +716,8 @@ inline UInt32 buildAPMaintenance(UInt8 *f,UInt32 capacity,UInt8 endpoint,const C
         const UInt32 params[]={0,0,7,8,26,44};
         const UInt32 values[]={0,0,t.slot,t.preamble,t.protection,1u|(t.protection?0x20u:0x10u)};
         htcWriteLE32(f+20,params[m.step]);htcWriteLE32(f+24,values[m.step]);}
-    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,bytes-8);htcWriteLE32(f+8,cmd);return bytes;
+    if(!htcWriteFrameLength(f,bytes))return 0;
+    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE32(f+8,cmd);return bytes;
 }
 // Linux v6.12 TLV teardown: DOWN, key disable (cipher NONE), peer
 // delete/unmap, STOP/stopped, then ECHO. CE consumption alone is not completion.
@@ -738,7 +745,8 @@ inline UInt32 buildDisconnectWMI(UInt8 *f,UInt32 capacity,UInt8 endpoint,const C
         cmd=0x1d001;connTLV(f+12,149,4);htcWriteLE32(p,0xa7590000u|((s.disconnectCount+1)&0xffff));break;
     default:return 0;
     }
-    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,static_cast<UInt16>(bytes-8));htcWriteLE32(f+8,cmd);
+    if(!htcWriteFrameLength(f,bytes))return 0;
+    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE32(f+8,cmd);
     return bytes;
 }
 // INSTALL_KEY follows Linux ath10k's 92-byte fixed command. Pairwise uses
@@ -773,7 +781,8 @@ inline UInt32 buildSecurityWMI(UInt8 *f,UInt32 capacity,UInt8 endpoint,const Con
         htcWriteLE32(p+12,3);htcWriteLE32(p+16,1);
     }else if(s.securityPhase==4){cmd=0x1d001;bytes=20;connTLV(f+12,149,4);htcWriteLE32(p,0xa7100057);}
     if(!bytes)return 0;
-    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,static_cast<UInt16>(bytes-8));htcWriteLE32(f+8,cmd);
+    if(!htcWriteFrameLength(f,bytes))return 0;
+    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE32(f+8,cmd);
     return bytes;
 }
 inline UInt32 buildStationManagement(UInt8 *f,UInt32 capacity,const ConnectionState &s) {
@@ -798,9 +807,10 @@ inline UInt32 buildStationManagement(UInt8 *f,UInt32 capacity,const ConnectionSt
     }
     size_t stationRSNLength=0;const UInt8 *stationRSN=s.secure?AthSecurity::stationRSNForGroup(s.groupCipher,stationRSNLength):nullptr;
     if(s.secure&&!stationRSN)return 0;
-    const UInt32 tail=2+s.ap.rateCount+(s.ap.rateCount>8?2:0)+(s.secure?stationRSNLength:0)+
-        (s.ap.wmmPresent?(s.ap.wmmVendor?9:3):0)+(s.htEnabled?28:0)+(s.vhtEnabled?17:0);
-    if(tail>capacity-n)return 0;
+    const size_t tail=2u+static_cast<size_t>(s.ap.rateCount)+(s.ap.rateCount>8?2u:0u)+
+        (s.secure?stationRSNLength:0u)+(s.ap.wmmPresent?(s.ap.wmmVendor?9u:3u):0u)+
+        (s.htEnabled?28u:0u)+(s.vhtEnabled?17u:0u);
+    if(n>capacity || tail>static_cast<size_t>(capacity-n))return 0;
     UInt32 first=s.ap.rateCount<8?s.ap.rateCount:8;f[n++]=1;f[n++]=static_cast<UInt8>(first);
     for(UInt32 i=0;i<first;++i)f[n++]=s.ap.rates[i];
     if(s.ap.rateCount>8){f[n++]=50;f[n++]=s.ap.rateCount-8;
@@ -1106,7 +1116,8 @@ inline UInt32 buildChannelSwitchWMI(UInt8 *f,UInt32 capacity,UInt8 endpoint,Conn
         htcWriteLE32(f+20,s.aid);for(UInt32 i=0;i<6;++i)f[24+i]=s.bssid[i];}
     else if(s.csa.phase==ChannelSwitchPhase::Barrier){cmd=0x1d001;connTLV(f+12,149,4);htcWriteLE32(f+16,channelSwitchCookie(s));}
     else return 0;
-    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,n-8);htcWriteLE32(f+8,cmd);return n;
+    if(!htcWriteFrameLength(f,n))return 0;
+    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE32(f+8,cmd);return n;
 }
 inline void receiveStationManagement(ConnectionState &s,const UInt8 *f,UInt32 bytes,UInt32 status,UInt32 rxChannel=0) {
     if(s.disconnect!=DisconnectStage::None || s.stage<LinkStage::Auth || s.stage==LinkStage::Failed || status&0x39u || bytes<24)return;
@@ -1433,11 +1444,12 @@ inline UInt32 buildHTTPacket(UInt8 *f,UInt32 capacity,const UInt8 *packet,UInt32
     UInt32 prefetch=length<50?length:50;bytes=24+((prefetch+3u)&~3u);
     f[8]=1;f[9]=management?0x65:((s.secure && (s.portAuthorized || s.rekeyKind))?0x42:0x46); // HTT >=3: TX_FRM for both management and Ethernet.
     const UInt8 tid=management?17:txPriorityTID(s,packet,length);if(tid==255)return 0;
-    htcWriteLE16(f+10,static_cast<UInt16>(0x800u|(UInt16(tid)<<6))); // POSTPONED, TID bits 6..10
+    htcWriteLE16(f+10,static_cast<UInt16>(0x800u|(UInt32(tid)<<6))); // POSTPONED, TID bits 6..10
     htcWriteLE16(f+12,static_cast<UInt16>(length));htcWriteLE16(f+14,s.txId);
     htcWriteLE32(f+16,management?address:frags);htcWriteLE32(f+20,0xffff);
     for(UInt32 i=0;i<prefetch;++i)f[24+i]=packet[i];
-    htcWriteLE16(f+2,static_cast<UInt16>(bytes-8));return bytes;
+    if(!htcWriteFrameLength(f,bytes))return 0;
+    return bytes;
 }
 inline UInt16 connBE16(const UInt8 *p){return static_cast<UInt16>((UInt16(p[0])<<8)|p[1]);}
 // Convert one RFC1042 A-MSDU subframe to Ethernet II.  The returned offset is
