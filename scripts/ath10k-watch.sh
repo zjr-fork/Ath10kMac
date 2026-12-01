@@ -50,18 +50,7 @@ snapshot() {
         echo "========== END DIAGNOSTIC EVENT =========="
     } >> "$LOG_FILE"
 }
-KLOG_PID=""
-cleanup() {
-    if [ -n "$KLOG_PID" ]; then kill "$KLOG_PID" 2>/dev/null || true; fi
-}
-trap cleanup EXIT INT TERM
-
 write_log "Ath10kMac watcher started; interval=${INTERVAL}s; log=$LOG_FILE"
-# Preserve the driver's kernel log stream between periodic snapshots.
-log stream --style compact --level debug \
-  --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"' \
-  >> "$LOG_FILE" 2>&1 &
-KLOG_PID=$!
 
 bad_count=0
 failure_active=0
@@ -87,6 +76,12 @@ while :; do
     else
         bad_count=0
     fi
+
+    # Query an overlapping log window each cycle. This avoids stream gaps and
+    # reopens the file, so bounded log rotation remains safe.
+    log show --last 20s --style compact --info --debug \
+      --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"' \
+      >> "$LOG_FILE" 2>&1 || true
 
     {
         printf '[%s] SAMPLE gateway=%s gateway_ok=%s internet_ping_ok=%s dns_ok=%s bad_streak=%s\n' \
