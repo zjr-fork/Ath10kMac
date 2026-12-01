@@ -396,11 +396,11 @@ inline void negotiateHighThroughput(ConnectionState &s){
         // 160/80+80 AP operation also contains the primary 80MHz segment.
         // Only explicitly allowed contiguous four-channel segments are used.
         const UInt32 c=primary80;bool valid=c>=6;
-        bool primary=false;for(int delta=-6;delta<=6;delta+=4){const int ch=static_cast<int>(c)+delta;
+        bool hasPrimary80=false;for(int delta=-6;delta<=6;delta+=4){const int ch=static_cast<int>(c)+delta;
             if(ch<=14 || !wmiScanChannelAllowed(static_cast<UInt32>(ch)) ||
                (!s.regulatory.stationDFS && channelNeedsDFS(static_cast<UInt32>(ch))))valid=false;
-            if(ch==static_cast<int>(s.operatingChannel))primary=true;}
-        if(valid && primary && channelDefinitionAllowed(s.operatingChannel,c,80,s.regulatory.stationDFS)){vhtWidth=80;vhtCenter=static_cast<UInt8>(c);}
+            if(ch==static_cast<int>(s.operatingChannel))hasPrimary80=true;}
+        if(valid && hasPrimary80 && channelDefinitionAllowed(s.operatingChannel,c,80,s.regulatory.stationDFS)){vhtWidth=80;vhtCenter=static_cast<UInt8>(c);}
     }
     UInt16 localMap=0xffff;
     for(UInt32 n=0;n<streams;++n){
