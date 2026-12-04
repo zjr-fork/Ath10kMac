@@ -31,10 +31,10 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  uint8_t _pendingRekeyKeys[AthSecurity::Supplicant<MacCrypto>::keyPayloadLength];uint32_t _pendingRekeyOperation;
  NSString *_pendingSSID,*_passwordForSave,*_connectedSSID;
  NSString *_menuProgressText;
- NSTimeInterval _scanStartedAt;
+ NSTimeInterval _scanStartedAt,_pendingEAPOLSince;
  NSTimeInterval _wakeNextCheckAt,_wakeDeadline;
  NSUInteger _iconFrame,_wakeRestartAttempts;
- BOOL _disconnecting,_rekeyKeysReady,_rekeyResponsePending;
+ BOOL _disconnecting,_rekeyKeysReady,_rekeyResponsePending,_securityHold;
  BOOL _session,_secure,_keysSubmitted,_m4Sent,_authorized,_failed,_scanInProgress,_waitingForDriver,_waitingForInitialScan,_autoConnectAttempted,_didSaveCredentials,_menuShowsConnected,_wakeRecoveryPending,_wakeRestartIssued;
 }
 -(void)updateMenuProgress:(NSString *)text;
@@ -54,7 +54,7 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
 @end
 @implementation Controller
 -(void)clearRekeyState {
- AthSecurity::wipe(_pendingRekeyKeys,sizeof(_pendingRekeyKeys));_pendingRekeyOperation=0;_rekeyKeysReady=NO;_rekeyResponsePending=NO;
+ AthSecurity::wipe(_pendingRekeyKeys,sizeof(_pendingRekeyKeys));_pendingRekeyOperation=0;_rekeyKeysReady=NO;_rekeyResponsePending=NO;_securityHold=NO;_pendingEAPOLSince=0;
 }
 -(kern_return_t)call:(uint32_t)op request:(AthControl::Request *)input response:(AthControl::Response *)output {
  AthControl::Request empty{};if(!input)input=&empty;input->operation=op;
@@ -445,7 +445,8 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  if(r){_statusHeading.stringValue=@"Driver unavailable";_status.stringValue=[NSString stringWithFormat:@"Could not open the driver (0x%x). Check its version and permissions.",r];_connect.enabled=NO;_refresh.enabled=NO;return;}
  _waitingForDriver=YES;_scanStartedAt=NSProcessInfo.processInfo.systemUptime;_refresh.enabled=NO;_refresh.title=@"Starting…";
  _statusHeading.stringValue=@"Starting Wi-Fi driver";_status.stringValue=@"macOS can finish starting while Ath10kMac initializes the adapter. Wi-Fi will appear when initialization completes.";
- [self rebuildStatusMenu];_timer=[NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
+ [self rebuildStatusMenu];_timer=[NSTimer timerWithTimeInterval:0.5 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
+ [[NSRunLoop mainRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
 }
 -(void)initialScanOrLoad {
  AthControl::Response st{};
@@ -603,9 +604,15 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  if(status.stage==11){NSString *reason=status.error[0]&&strcmp(status.error,"none")?[[NSString alloc] initWithUTF8String:status.error]:@"The access point rejected or timed out the connection.";[self fail:reason];return;}
  _disconnect.enabled=(status.flags&128) && (status.flags&4);
  if(_secure){
-  for(unsigned i=0;i<4&&!_rekeyKeysReady&&!_rekeyResponsePending;++i){AthControl::Response rx{};
+  const uint64_t securityNowMs=(uint64_t)(NSProcessInfo.processInfo.systemUptime*1000.0);
+  if(_supplicant.expirePairwiseAttempt(securityNowMs)){
+   // Only an unverified M1 candidate can expire. Drop its unsent M2, keep
+   // the established driver keys, and release/reuse the EAPOL hold below.
+   AthSecurity::wipe(_pending,sizeof(_pending));_pendingLength=0;
+  }
+  for(unsigned i=0;i<4&&!_pendingLength&&!_rekeyKeysReady&&!_rekeyResponsePending;++i){AthControl::Response rx{};
    if([self call:AthControl::ReceiveEAPOL request:nullptr response:&rx])break;
-   auto result=_supplicant.receive(rx.data,rx.length);
+   auto result=_supplicant.receiveAt(rx.data,rx.length,securityNowMs);
    if(result==AthSecurity::Supplicant<MacCrypto>::Fatal){[self fail:[NSString stringWithUTF8String:_supplicant.error]];return;}
    if(result==AthSecurity::Supplicant<MacCrypto>::Keys){
     AthControl::Request keys{};keys.length=AthSecurity::Supplicant<MacCrypto>::keyPayloadLength;memcpy(keys.data,_supplicant.keys,keys.length);
@@ -621,8 +628,23 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
    if(result==AthSecurity::Supplicant<MacCrypto>::Keys||result==AthSecurity::Supplicant<MacCrypto>::Reply||
       result==AthSecurity::Supplicant<MacCrypto>::GroupKeys||result==AthSecurity::Supplicant<MacCrypto>::PairKeys){
     memcpy(_pending,_supplicant.output,_supplicant.outputLength);_pendingLength=_supplicant.outputLength;
+    _pendingEAPOLSince=NSProcessInfo.processInfo.systemUptime;
    }
    if(_rekeyKeysReady)break;
+  }
+  // Bound a permanently Busy reply or failed hold release. Do not leave the
+  // controlled port's ordinary output stalled forever if firmware cannot drain.
+  if((_pendingLength||_securityHold) && NSProcessInfo.processInfo.systemUptime-_pendingEAPOLSince>=15.0){
+   [self fail:@"WPA2 EAPOL response timed out while waiting for the adapter."];return;
+  }
+  // Stop admitting ordinary TX before waiting for CE4 to drain. Otherwise
+  // SendEAPOL can remain Busy forever during sustained traffic / pairwise M1.
+  if(_pendingLength&&!_securityHold){
+   AthControl::Request hold{};hold.index=1;
+   kern_return_t r=[self call:AthControl::SecurityHold request:&hold response:nullptr];
+   if(r==kIOReturnBusy||r==kIOReturnNotReady)return;
+   if(r){[self fail:@"Could not pause data TX for WPA2 key exchange."];return;}
+   _securityHold=YES;
   }
   if(_rekeyKeysReady){
    AthControl::Request rekey{};rekey.length=sizeof(_pendingRekeyKeys);memcpy(rekey.data,_pendingRekeyKeys,sizeof(_pendingRekeyKeys));
@@ -637,6 +659,13 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
    kern_return_t r=[self call:AthControl::SendEAPOL request:&tx response:nullptr];
    if(!r){_pendingLength=0;if(_rekeyResponsePending)_rekeyResponsePending=NO;else if(_keysSubmitted)_m4Sent=YES;}
    else if(r!=kIOReturnBusy && r!=kIOReturnNotReady){[self fail:@"Failed to send the EAPOL response."];return;}
+  }
+  if(_securityHold&&!_pendingLength&&!_rekeyKeysReady&&!_rekeyResponsePending){
+   AthControl::Request hold{};hold.index=0;
+   kern_return_t r=[self call:AthControl::SecurityHold request:&hold response:nullptr];
+   if(r==kIOReturnBusy||r==kIOReturnNotReady)return;
+   if(r){[self fail:@"Could not resume data TX after WPA2 key exchange."];return;}
+   _securityHold=NO;_pendingEAPOLSince=0;
   }
   if(_m4Sent&&!_authorized&&!(status.flags&8)&&status.phase==3){
    kern_return_t r=[self call:AthControl::Authorize request:nullptr response:nullptr];if(!r)_authorized=YES;

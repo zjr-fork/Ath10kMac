@@ -226,6 +226,14 @@ struct ConnectionState {
     RXSecurityDiagnostics rxSecurity{};
     const char *error="none";
 };
+// Keep the producer and the worker's queue-resume decision in agreement.
+inline bool dataTXBlocked(const ConnectionState &s){
+    return s.stage!=LinkStage::Connected || !s.portAuthorized || s.cancelRequested ||
+        s.disconnect!=DisconnectStage::None || s.maintenance.blocked || s.eapolPause ||
+        s.spectrum.pending || s.spectrum.inFlight || s.probe.active || s.csa.blocked ||
+        s.radio.blocked || s.radio.powerBlocked || s.txOwned || s.txPauseMask ||
+        s.dataPending>=kDataTxSlots;
+}
 inline bool connectionHasError(const ConnectionState &s){
     return s.error && !(s.error[0]=='n' && s.error[1]=='o' && s.error[2]=='n' && s.error[3]=='e' && !s.error[4]);
 }

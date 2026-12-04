@@ -13,7 +13,7 @@ template<class Crypto> class Supplicant {
  unsigned state=0;
  uint8_t establishedPTK[48]{},establishedANonce[32]{},establishedSNonce[32]{},currentGTK[32]{};
  uint8_t savedGroup[512]{},groupAck[128]{};size_t savedGroupLength=0,groupAckLength=0;
- uint64_t groupReplay=0;uint8_t currentGTKIndex=0,groupCipher=0;bool pairRekey=false;
+ uint64_t groupReplay=0,pairwiseSinceMs=0;uint8_t currentGTKIndex=0,groupCipher=0;bool pairRekey=false,pairwiseTimerArmed=false;
  bool derive(){
   static constexpr char label[]="Pairwise key expansion";
   uint8_t input[sizeof(label)+76+1]{},digest[20]{};
@@ -59,7 +59,20 @@ public:
  void cancelPairwiseAttempt(){
   if(!pairwisePending())return;
   copy(ptk,establishedPTK,48);copy(anonce,establishedANonce,32);copy(snonce,establishedSNonce,32);
-  pairRekey=false;state=3;outputLength=0;
+  pairRekey=false;state=3;outputLength=0;pairwiseTimerArmed=false;pairwiseSinceMs=0;
+  replay1=replay3;wipe(m2,sizeof(m2));m2Length=0;wipe(output,sizeof(output));
+ }
+ // A candidate M1 is not authenticated. Never let retries extend its lifetime.
+ bool expirePairwiseAttempt(uint64_t nowMs){
+  if(!pairwisePending() || !pairwiseTimerArmed || nowMs<pairwiseSinceMs || nowMs-pairwiseSinceMs<10000)return false;
+  cancelPairwiseAttempt();return true;
+ }
+ Result receiveAt(const uint8_t *frame,size_t length,uint64_t nowMs){
+  const bool pending=pairwisePending();
+  const Result result=receive(frame,length);
+  if(!pending && pairwisePending()){pairwiseSinceMs=nowMs;pairwiseTimerArmed=true;}
+  if(!pairwisePending()){pairwiseTimerArmed=false;pairwiseSinceMs=0;}
+  return result;
  }
  ~Supplicant(){reset();}
  void reset(){wipe(this,sizeof(*this));error="none";}
@@ -84,7 +97,7 @@ public:
     // a timed-out candidate can be discarded without tearing down the link.
     if(!Crypto::random(snonce,32))return fail("Falha ao gerar nonce de renovação.");
     copy(anonce,p+17,32);if(!derive())return fail("Falha na derivação da nova PTK.");
-    pairRekey=true;state=2;
+    pairRekey=true;state=2;replay1=replay;
    }
    if(state==2 && (replay<replay1 || !equal(p+17,anonce,32)))return Ignore;
    if(state==1){copy(anonce,p+17,32);if(!derive())return fail("Falha na derivação da PTK.");}

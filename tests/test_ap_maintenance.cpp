@@ -94,5 +94,28 @@ int main(){
      d.pump(2500,2900);assert(s.maintenance.applied.protection==1 && s.maintenance.applied.slot==1 && s.maintenance.applied.preamble==1);
      bool rts=false;for(auto &f:d.wire)if(Ath10k::wmiReadLE32(f.data()+8)==0x5008 && Ath10k::wmiReadLE32(f.data()+20)==44){assert(Ath10k::wmiReadLE32(f.data()+24)==0x21);rts=true;}assert(rts);
      d.releaseWMIRuntime();}
+    // A transient WMM change reverts before TX drains, then changes much later.
+    {APDriver d;d.enableQoS();auto &s=d._connection;
+     d.announce(15,4);s.dataPending=1;
+     assert(!d.serviceAPMaintenance(2500) && s.maintenance.draining);
+     d.announce(14,3);assert(!d.serviceAPMaintenance(2510));
+     assert(!s.maintenance.draining && !s.maintenance.blocked && !s.maintenance.sinceMs);
+     d.announce(15,5);assert(!d.serviceAPMaintenance(12500));
+     assert(s.maintenance.draining && s.maintenance.sinceMs==12500);
+     s.dataPending=0;d.pump(12510,12800);
+     assert(d._wmiLive.active && !s.maintenance.blocked && s.maintenance.applied.wmm[0]==5);
+     d.releaseWMIRuntime();}
+    // A competing EAPOL exchange/scan can defer an *unsubmitted* drain.
+    // Resuming after the old deadline must not stop the entire runtime.
+    for(bool scan:{false,true}){
+     APDriver d;d.enableQoS();auto &s=d._connection;d.announce(15,4);s.dataPending=1;
+     assert(!d.serviceAPMaintenance(2500) && s.maintenance.draining);
+     if(scan)d._wmiScan.completed=false;else s.eapolPause=true;
+     assert(!d.serviceAPMaintenance(2510) && !s.maintenance.draining && !s.maintenance.sinceMs && s.maintenance.blocked);
+     d._wmiScan.completed=true;s.eapolPause=false;
+     assert(!d.serviceAPMaintenance(10000) && s.maintenance.draining && s.maintenance.sinceMs==10000);
+     s.dataPending=0;d.pump(10010,10300);
+     assert(d._wmiLive.active && !s.maintenance.blocked && s.maintenance.applied.wmm[0]==4);
+     d.releaseWMIRuntime();}
     actions();puts("AP maintenance passed: WMM/EDCA, counter wrap, snapshots/ECHO/credits, ERP/slot/preamble/RTS, SMPS/NSS and transaction drain.");
 }

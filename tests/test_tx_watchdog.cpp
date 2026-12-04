@@ -88,6 +88,48 @@ int main(){
         assert(!strcmp(hung.serviceDataTX(deadline),"data-tx-pause-timeout"));
         assert(hung._connection.dataPending==Ath10k::kDataTxSlots);hung.releaseWMIRuntime();
     }
+    // All completions can arrive while EAPOL or another independent gate
+    // still blocks TX. Clearing that gate must resume without another HTT event.
+    for(int gate=0;gate<8;++gate){
+        WatchdogDriver d;auto &s=d._connection;const auto id=d.submit(1800);
+        d.queueEnabled=true;d._dataTXStalled=true;
+        auto block=[&](bool v){switch(gate){
+            case 0:s.eapolPause=v;break;
+            case 1:s.maintenance.blocked=v;break;
+            case 2:s.radio.blocked=v;break;
+            case 3:s.csa.blocked=v;break;
+            case 4:s.probe.active=v;break;
+            case 5:s.spectrum.pending=v;break;
+            case 6:s.txOwned=v;break;
+            case 7:s.txPauseMask=v?2:0;break;
+        }};
+        block(true);d.complete(id);assert(!d.serviceDataTX(1810));
+        assert(!s.dataPending && d._dataTXStalled && !d.queue.wakes);
+        block(false);assert(!d.serviceDataTX(1820));
+        assert(!d._dataTXStalled && d.queue.wakes==1 && d._perf.txWakeups==1);
+        assert(!d.serviceDataTX(1830) && d.queue.wakes==1);
+        d.releaseWMIRuntime();
+    }
+    // No DMA completion is needed when the first frame stalled during a pause.
+    {
+        WatchdogDriver d;auto &s=d._connection;d.queueEnabled=true;
+        s.txPauseMask=2;assert(!d.serviceDataTX(1800) && !s.dataPauseArmed); // idle
+        d._dataTXStalled=true;assert(!d.serviceDataTX(1810) && s.dataPauseArmed);
+        assert(!d.serviceDataTX(31809));
+        assert(!strcmp(d.serviceDataTX(31810),"data-tx-pause-timeout"));
+        assert(!s.dataPending && !d.queue.wakes && s.dataTimeouts==1);
+        d.releaseWMIRuntime();
+    }
+    // Two independent blockers: releasing one must not consume the wakeup.
+    {
+        WatchdogDriver d;auto &s=d._connection;d.queueEnabled=true;d._dataTXStalled=true;
+        s.eapolPause=true;s.txPauseMask=2;assert(!d.serviceDataTX(1800));
+        s.txPauseMask=0;s.txWakePending=true;assert(!d.serviceDataTX(1810));
+        assert(s.txWakePending && !d.queue.wakes);
+        s.eapolPause=false;assert(!d.serviceDataTX(1820));
+        assert(!s.txWakePending && d.queue.wakes==1 && !d._dataTXStalled);
+        d.releaseWMIRuntime();
+    }
     // Teardown cannot pretend that a retained firmware payload has completed.
     {
         WatchdogDriver d;d.submit(1800);assert(!d.serviceDataTX(1810));

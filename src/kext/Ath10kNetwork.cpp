@@ -405,7 +405,7 @@ UInt32 Ath10kPCIDevice::outputPacket(mbuf_t packet,void *)
     if(powerIOBlocked() || !_networkLinkUp || !_networkEnabled || !_wmiLive.active || _connection.stage!=Ath10k::LinkStage::Connected){
         freePacket(packet);return kIOReturnOutputDropped;
     }
-    if(!_connection.portAuthorized || _connection.maintenance.blocked || _connection.eapolPause || _connection.spectrum.pending || _connection.spectrum.inFlight || _connection.probe.active || _connection.csa.blocked || _connection.radio.blocked || _connection.radio.powerBlocked || _connection.txOwned || _connection.txPauseMask || _connection.dataPending>=Ath10k::kDataTxSlots){
+    if(Ath10k::dataTXBlocked(_connection)){
         _dataTXStalled=true;
         ++_connection.dataStalls;
         if(_connection.txOwned || _connection.eapolPause || !_connection.portAuthorized)++_connection.stallManagement;
@@ -595,6 +595,14 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
             d.mlmeSubtype,d.mlmeReason,d.mlmeChannel,static_cast<UInt32>(s.stage),s.securityPhase,s.peerCount,s.error);
     }
     const char *dataError=serviceDataTX(nowMs);if(dataError)return dataError;
+    // Only an unsubmitted AP drain can be deferred. A competing transaction
+    // may own the worker for seconds; its time is not an AP drain timeout.
+    if(!s.maintenance.step && s.maintenance.draining &&
+       (s.eapolPause || s.rekeyKind || !s.portAuthorized || s.stats.step || s.radio.step ||
+        s.radio.blocked || s.radio.powerBlocked || s.csa.phase!=Ath10k::ChannelSwitchPhase::Idle ||
+        s.probe.active || !_wmiScan.completed)){
+        s.maintenance.draining=false;s.maintenance.sinceMs=0;
+    }
     if(s.stage==LinkStage::Failed && s.disconnect==Ath10k::DisconnectStage::None){
         if(s.cancelRequested || (s.error && (!strcmp(s.error,"authentication-rejected") || !strcmp(s.error,"association-rejected") || !strcmp(s.error,"ap-disconnected") || !strcmp(s.error,"peer-unmapped") || !strcmp(s.error,"vdev-start-rejected"))))s.cancelRequested=true;
         else return s.error;
@@ -626,7 +634,7 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
             if(!s.txManagement && getOutputQueue())getOutputQueue()->service(1); // IOBasicOutputQueue::kServiceAsync, avoid recursive output
         }else if(nowMs-s.txSinceMs>=5000)return "packet-completion-timeout";
     }
-    if(s.txWakePending && !s.probe.active && !s.txPauseMask && !s.csa.blocked && !(s.radio.blocked || s.radio.powerBlocked) && !s.txOwned){
+    if(s.txWakePending && !Ath10k::dataTXBlocked(s)){
         s.txWakePending=false;
         if(getOutputQueue())getOutputQueue()->service(1);
     }
@@ -834,11 +842,18 @@ const char *Ath10kPCIDevice::serviceAPMaintenance(UInt64 nowMs)
 {
     auto &s=_connection;auto &m=s.maintenance;
     if(!m.step){
-        if(s.cancelRequested || s.disconnect!=Ath10k::DisconnectStage::None){m.blocked=false;return nullptr;}
+        if(s.cancelRequested || s.disconnect!=Ath10k::DisconnectStage::None){m.blocked=false;m.draining=false;m.sinceMs=0;return nullptr;}
         if(s.stats.step || s.submitted || s.radio.step || s.radio.blocked || s.radio.powerBlocked || s.rekeyKind || s.eapolPause ||
-           s.csa.phase!=Ath10k::ChannelSwitchPhase::Idle || s.probe.active || !s.portAuthorized)return nullptr;
+           s.csa.phase!=Ath10k::ChannelSwitchPhase::Idle || s.probe.active || !s.portAuthorized || !_wmiScan.completed){
+            m.draining=false;m.sinceMs=0;return nullptr;
+        }
         const auto desired=Ath10k::desiredAPConfig(s);
-        if(m.valid && Ath10k::sameAPConfig(desired,m.applied)){m.blocked=false;return nullptr;}
+        if(m.valid && Ath10k::sameAPConfig(desired,m.applied)){
+            // An AP can revert a beacon parameter while we are draining TX.
+            // Disarm the abandoned transaction, including its old deadline.
+            if(m.blocked)s.txWakePending=true;
+            m.blocked=false;m.draining=false;m.sinceMs=0;return nullptr;
+        }
         if(!m.draining){m.draining=true;m.blocked=true;m.sinceMs=nowMs;}
         if(nowMs-m.sinceMs>=5000)return "ap-maintenance-drain-timeout";
         if(s.wmiOwned || s.txOwned || s.dataPending || !_wmiScan.completed || _wmiScan.txOwned || _wmi.credits.outstanding)return nullptr;
@@ -1141,8 +1156,7 @@ const char *Ath10kPCIDevice::submitDataPacket(const UInt8 *data,UInt32 bytes,UIn
 {
     auto &s=_connection;
     if(powerIOBlocked() || !data || bytes<14 || bytes>Ath10k::kEthernetFrameMax || !Ath10k::ethernetFrameAllowed(data,bytes) || !_wmiLive.active || _dmaQuarantine ||
-       s.stage!=Ath10k::LinkStage::Connected || !s.portAuthorized || s.disconnect!=Ath10k::DisconnectStage::None ||
-       s.txOwned || s.maintenance.blocked || s.spectrum.pending || s.spectrum.inFlight || s.probe.active || s.txPauseMask || s.csa.blocked || (s.radio.blocked || s.radio.powerBlocked) || s.dataPending>=Ath10k::kDataTxSlots)return "data-tx-not-ready";
+       Ath10k::dataTXBlocked(s))return "data-tx-not-ready";
     const UInt8 tid=Ath10k::txPriorityTID(s,data,bytes);
     if(tid==255){++s.txAdmissionDropped;return nullptr;}
     UInt32 index=0;while(index<Ath10k::kDataTxSlots && s.dataTX[index].owned)++index;
@@ -1188,7 +1202,35 @@ const char *Ath10kPCIDevice::submitDataPacket(const UInt8 *data,UInt32 bytes,UIn
 const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
 {
     serviceRXReorder(nowMs);
-    auto &s=_connection;if(!s.dataPending){s.dataStallArmed=s.dataPauseArmed=false;return nullptr;}
+    auto &s=_connection;
+    // A stall is a level, not a completion edge. In particular, the last
+    // completion can arrive while radio/management/EAPOL still blocks TX.
+    // Retry from the worker even with no outstanding DMA descriptors.
+    auto resumeQueue=[&](){
+        if(_dataTXStalled && _networkEnabled && _networkLinkUp && _wmiLive.active &&
+           !powerIOBlocked() && !Ath10k::dataTXBlocked(s) &&
+           s.dataPending<=Ath10k::kDataTxSlots*3/4 && getOutputQueue()){
+            _dataTXStalled=false;s.txWakePending=false;++_perf.txWakeups;
+            getOutputQueue()->service(1); // async; never recurse into outputPacket
+        }
+    };
+    if(!s.dataPending){
+        s.dataStallArmed=false;
+        // A lost firmware WAKE can stall the first packet, before any DMA
+        // is posted. Bound this case only when the host actually has demand.
+        if(_dataTXStalled && _networkEnabled && _networkLinkUp && _wmiLive.active &&
+           s.txPauseMask && s.stage==Ath10k::LinkStage::Connected &&
+           s.portAuthorized && !s.cancelRequested && s.disconnect==Ath10k::DisconnectStage::None){
+            if(!s.dataPauseArmed){s.dataPauseArmed=true;s.dataPauseSinceMs=nowMs;}
+            const UInt64 limit=_wmiScan.completed?30000:Ath10k::kWMIScanHostMs;
+            if(nowMs>=s.dataPauseSinceMs && nowMs-s.dataPauseSinceMs>=limit){
+                ++s.dataTimeouts;
+                IOLog("Ath10kMac: DATA TX watchdog reason=pause-timeout pending=0 pause=0x%x scan-active=%u\n",s.txPauseMask,!_wmiScan.completed);
+                return "data-tx-pause-timeout";
+            }
+        }else s.dataPauseArmed=false;
+        resumeQueue();return nullptr;
+    }
     const UInt32 entries=Ath10k::kCEHostConfig[4].srcEntries,mask=entries-1;
     Ath10k::CESnapshot snap{};
     if(!Ath10k::readCESnapshot(_regs,4,snap) || !validateBMIPipeStructure(4,snap) ||
@@ -1197,7 +1239,7 @@ const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
     if(moved>queued)return "data-tx-ce-overrun";
     if(moved && !_ceSrcRings[4].syncFromDevice())return "data-tx-completion-sync";
     const bool blocked=s.txPauseMask || !_wmiScan.completed;
-    bool wake=false,progress=false;
+    bool progress=false;
     UInt32 oldest=Ath10k::kDataTxSlots;UInt64 oldestAge=0;
     auto report=[&](const char *reason,UInt32 index,UInt64 age){
         const auto &slot=s.dataTX[index];
@@ -1227,7 +1269,7 @@ const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
             else {++s.txPackets;s.txBytes+=slot.bytes;}
             const UInt64 elapsed=nowMs-slot.sinceMs;s.dataLatencyMs+=elapsed;
             if(elapsed>s.dataLatencyMaxMs)s.dataLatencyMaxMs=elapsed;
-            ++s.dataCompleted;slot.owned=false;--s.dataPending;wake=true;
+            ++s.dataCompleted;slot.owned=false;--s.dataPending;
             progress=true;
         }else{
             const UInt64 age=nowMs>=slot.sinceMs?nowMs-slot.sinceMs:0;
@@ -1270,9 +1312,6 @@ const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
             }
         }
     }
-    if(wake && _dataTXStalled && !s.probe.active && !s.txPauseMask && !s.csa.blocked && !(s.radio.blocked || s.radio.powerBlocked) && !s.txOwned &&
-       s.dataPending<=Ath10k::kDataTxSlots*3/4 && s.disconnect==Ath10k::DisconnectStage::None && getOutputQueue()){
-        _dataTXStalled=false;++_perf.txWakeups;getOutputQueue()->service(1);
-    }
+    resumeQueue();
     return nullptr;
 }

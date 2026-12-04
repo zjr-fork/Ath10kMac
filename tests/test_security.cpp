@@ -90,6 +90,20 @@ static void rekeyTests(){
  assert(s.receive(v_m3,sizeof(v_m3))==S::Ignore);
  assert(s.receive(r_group_after_pair,sizeof(r_group_after_pair))==S::GroupKeys);
  s.reset();assert(s.receive(r_pair1,sizeof(r_pair1))==S::Ignore);
+ // Production timed path: an unverified M1 with a high counter must not
+ // poison the live PTK or indefinitely postpone an authentic GTK exchange.
+ start(s);assert(s.receiveAt(v_m1,sizeof(v_m1),100)==S::Reply);
+ assert(s.receiveAt(v_m3,sizeof(v_m3),200)==S::Keys);
+ changed.assign(r_pair1,r_pair1+sizeof(r_pair1));changed[14+9+7]=255;
+ assert(s.receiveAt(changed.data(),changed.size(),1000)==S::Reply && s.pairwisePending());
+ assert(s.receiveAt(changed.data(),changed.size(),10999)==S::Reply);
+ assert(!s.expirePairwiseAttempt(10999));assert(s.expirePairwiseAttempt(11000));
+ assert(!s.pairwisePending() && s.outputLength==0);
+ assert(s.receiveAt(r_group_new,sizeof(r_group_new),11001)==S::GroupKeys);
+ assert(s.receiveAt(r_pair1,sizeof(r_pair1),11002)==S::Reply);
+ assert(s.receiveAt(r_pair3,sizeof(r_pair3),11003)==S::PairKeys);
+ assert(!s.expirePairwiseAttempt(30000));
+
 }
 
 int main(){
