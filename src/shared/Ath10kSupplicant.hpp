@@ -95,13 +95,13 @@ public:
     if(replay<=replay3 || replay<=groupReplay || equal(p+17,anonce,32))return Ignore;
     // M1 is unauthenticated. Retain the established keys until a valid M3;
     // a timed-out candidate can be discarded without tearing down the link.
-    if(!Crypto::random(snonce,32))return fail("Falha ao gerar nonce de renovação.");
-    copy(anonce,p+17,32);if(!derive())return fail("Falha na derivação da nova PTK.");
+    if(!Crypto::random(snonce,32))return fail("Failed to generate rekey nonce.");
+    copy(anonce,p+17,32);if(!derive())return fail("Failed to derive the new PTK.");
     pairRekey=true;state=2;replay1=replay;
    }
    if(state==2 && (replay<replay1 || !equal(p+17,anonce,32)))return Ignore;
-   if(state==1){copy(anonce,p+17,32);if(!derive())return fail("Falha na derivação da PTK.");}
-   replay1=replay;m2Length=response(m2,p,true);if(!m2Length)return fail("Falha no MIC da mensagem 2.");
+   if(state==1){copy(anonce,p+17,32);if(!derive())return fail("Failed to derive the PTK.");}
+   replay1=replay;m2Length=response(m2,p,true);if(!m2Length)return fail("Message 2 MIC failed.");
    copy(output,m2,m2Length);outputLength=m2Length;state=2;return Reply;
   }
   if(state>=3 && info==0x1382){
@@ -114,7 +114,7 @@ public:
    bool verified=mic(check,n) && equal(check+81,p+81,16);wipe(check,sizeof(check));
    if(!verified)return Ignore;
    size_t encrypted=be16(p+97);
-   if(!unwrap(p+99,encrypted,plain)){wipe(plain,sizeof(plain));return fail("GTK de renovação inválida.");}
+   if(!unwrap(p+99,encrypted,plain)){wipe(plain,sizeof(plain));return fail("Invalid rekey GTK.");}
    size_t bytes=encrypted-8,at=0;bool haveGTK=false,valid=true;
    copy(candidate+50,p+65,6);candidate[48]=groupCipher;
    while(at<bytes){
@@ -132,12 +132,12 @@ public:
     }
     at+=len;
    }
-   if(!valid || !haveGTK){wipe(candidate,sizeof(candidate));wipe(plain,sizeof(plain));return fail("KDE de GTK inválida.");}
+   if(!valid || !haveGTK){wipe(candidate,sizeof(candidate));wipe(plain,sizeof(plain));return fail("Invalid GTK KDE.");}
    const size_t gtkBytes=groupCipher==cipherTKIP?32:16;
    const bool sameKey=equal(currentGTK,candidate+16,gtkBytes);
-   if(sameKey && currentGTKIndex!=candidate[49]){wipe(candidate,sizeof(candidate));wipe(plain,sizeof(plain));return fail("GTK reutilizada em outro índice.");}
+   if(sameKey && currentGTKIndex!=candidate[49]){wipe(candidate,sizeof(candidate));wipe(plain,sizeof(plain));return fail("GTK reused at another index.");}
    groupAckLength=response(groupAck,p,false,true);
-   if(!groupAckLength){wipe(candidate,sizeof(candidate));wipe(plain,sizeof(plain));return fail("Falha no MIC de renovação GTK.");}
+   if(!groupAckLength){wipe(candidate,sizeof(candidate));wipe(plain,sizeof(plain));return fail("GTK rekey MIC failed.");}
    copy(savedGroup,p,n);savedGroupLength=n;groupReplay=replay;
    copy(output,groupAck,groupAckLength);outputLength=groupAckLength;
    if(!sameKey){copy(keys,candidate,keyPayloadLength);copy(currentGTK,candidate+16,gtkBytes);currentGTKIndex=candidate[49];}
@@ -157,18 +157,18 @@ public:
    if(replay>replay3 && n==savedLength && equal(p+65,savedM3+65,8) && equal(p+97,savedM3+97,n-97)){
     uint8_t check[512]{};copy(check,p,n);wipe(check+81,16);
     bool verified=mic(check,n) && equal(check+81,p+81,16);wipe(check,sizeof(check));
-    if(verified){m4Length=response(m4,p,false);if(!m4Length)return fail("Falha no MIC da resposta repetida.");
+    if(verified){m4Length=response(m4,p,false);if(!m4Length)return fail("Repeated response MIC failed.");
      replay3=replay;copy(savedM3,p,n);copy(output,m4,m4Length);outputLength=m4Length;return Reply;}
    }
    return Ignore;
   }
   if(replay<=replay1)return Ignore;
   uint8_t check[512]{},plain[384]{};copy(check,p,n);wipe(check+81,16);
-  if(!mic(check,n)){wipe(check,sizeof(check));return fail("Falha criptográfica.");}
+  if(!mic(check,n)){wipe(check,sizeof(check));return fail("Cryptographic failure.");}
   bool verified=equal(check+81,p+81,16);wipe(check,sizeof(check));
-  if(!verified)return pairRekey?Ignore:fail("MIC inválido: confira a senha da rede.");
+  if(!verified)return pairRekey?Ignore:fail("Invalid MIC: check the network password.");
   size_t encrypted=be16(p+97);
-  if(!unwrap(p+99,encrypted,plain)){wipe(plain,sizeof(plain));return fail("Dados de chave inválidos.");}
+  if(!unwrap(p+99,encrypted,plain)){wipe(plain,sizeof(plain));return fail("Invalid key data.");}
   size_t bytes=encrypted-8,at=0;bool haveRSN=false,haveGTK=false,valid=true;
   uint8_t candidate[keyPayloadLength]{};copy(candidate,ptk+32,16);copy(candidate+50,p+65,6);candidate[48]=groupCipher;
   while(at<bytes){
@@ -186,9 +186,9 @@ public:
    }
    at+=len;
   }
-  if(!valid||!haveRSN||!haveGTK){wipe(candidate,sizeof(candidate));wipe(plain,sizeof(plain));return fail("RSN ou GTK inválida na mensagem 3.");}
+  if(!valid||!haveRSN||!haveGTK){wipe(candidate,sizeof(candidate));wipe(plain,sizeof(plain));return fail("Invalid RSN or GTK in message 3.");}
   copy(keys,candidate,sizeof(keys));wipe(candidate,sizeof(candidate));wipe(plain,sizeof(plain));
-  m4Length=response(m4,p,false);if(!m4Length)return fail("Falha no MIC da mensagem 4.");
+  m4Length=response(m4,p,false);if(!m4Length)return fail("Message 4 MIC failed.");
   copy(savedM3,p,n);savedLength=n;replay3=replay;state=3;
   const bool wasRekey=pairRekey;
   copy(establishedPTK,ptk,48);copy(establishedANonce,anonce,32);copy(establishedSNonce,snonce,32);

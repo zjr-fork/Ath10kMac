@@ -3,6 +3,7 @@ BUILD_DIR := $(PROJ_ROOT)/build
 OUT_DIR   := $(BUILD_DIR)/out
 OUT_KEXT  := $(OUT_DIR)/Ath10kMac.kext
 OUT_BIN   := $(OUT_KEXT)/Contents/MacOS/Ath10kMac
+KEXT_TEMPLATE := $(PROJ_ROOT)/templates/Ath10kMac.kext
 
 SDK   = $(shell xcrun --show-sdk-path)
 PYTHON ?= python3
@@ -90,9 +91,9 @@ $(OBJS): Makefile $(BUILD_DIR)/experiment-config
 $(OBJS): src/kext/Ath10kMulticast.hpp src/kext/Ath10kConnection.hpp src/shared/Ath10kControl.hpp
 $(OBJS): src/kext/Ath10kRuntimePower.hpp src/kext/Ath10kFirmwareStats.hpp
 
-$(OUT_BIN): Makefile $(OBJS) Ath10kMac.kext/Contents/Info.plist
+$(OUT_BIN): Makefile $(OBJS) $(KEXT_TEMPLATE)/Contents/Info.plist
 	@mkdir -p "$(OUT_KEXT)/Contents/MacOS"
-	@cp Ath10kMac.kext/Contents/Info.plist "$(OUT_KEXT)/Contents/Info.plist"
+	@cp "$(KEXT_TEMPLATE)/Contents/Info.plist" "$(OUT_KEXT)/Contents/Info.plist"
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
 
 clean:

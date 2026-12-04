@@ -8,20 +8,20 @@
 
 Ath10kMac 是一个实验性的 macOS 内核扩展（kext），面向 Intel x86_64 Mac 与黑苹果（Hackintosh）系统上的 Qualcomm Atheros Wi-Fi 网卡。它是 [jonasw8/Ath10kMac](https://github.com/jonasw8/Ath10kMac) 的社区分支。
 
-本分支记录并扩展了 三星 NP800G5M-X06CN 上 QCA9377 网卡的支持。构建成功只代表代码编译通过，并不证明 Wi-Fi 在其它网卡版本、笔记本、macOS 版本或路由器上可用。
+本分支记录并扩展了三星 NP800G5M-X06CN 上 QCA9377 网卡的支持。构建成功只代表代码编译通过，并不证明 Wi-Fi 在其它网卡版本、笔记本、macOS 版本或路由器上可用。
 
-### 编译产物
+### 构建输出
 
-当前本地构建产物（Intel x86_64）：
+`make kext` / `make app` 会生成本地构建输出（Intel x86_64，不提交到仓库）：
 
-- **Kext**: [Ath10kMac.kext](build/out/Ath10kMac.kext)
-- **App**: [Ath10k Connectivity.app](build/Ath10k%20Connectivity.app)
+- **Kext**: `build/out/Ath10kMac.kext`
+- **App**: `build/Ath10k Connectivity.app`
 
-这两个目录是本地 `make kext` / `make app` 的输出，不是 GitHub 发行包。驱动仍属实验性，首次测试请先使用可恢复的 USB EFI，不要直接替换正在使用的内置 EFI。
+这些路径是本地构建结果，不是 GitHub 发行包。驱动仍属实验性，首次测试请先使用可恢复的 USB EFI，不要直接替换正在使用的内置 EFI。
 
 ### 本分支的改动
 
-- 新增一个 QCA9377 board-data 配置，对应 subsystem **144d:4133**（三星 NP800G5M-X06CN）。它使用已验证 `board-2.bin` 中精确的 API2 条目（8124 字节，SHA-256 `cb4aa4796ed742722925d82eab92a85d9c400dda05e6f878b492264454b1b81d`）。目标机器报告 `hw1.1`，选择 `board-api2-exact`，可以扫描网络、连接 WPA2（包括 AES/TKIP 混合组播密钥的 AP）、获取 DHCP 并通过双向流量测试。
+- 新增 QCA9377 subsystem **144d:4133**（三星 NP800G5M-X06CN）支持，并把固件准备改为构建期自动枚举 `board-2.bin` 的精确 API2 条目：QCA6174 hw3.2 65 个 key / 27 份唯一 payload，QCA9377 hw1.1 37 个 key / 7 份唯一 payload，共生成 102 个 profile、34 份唯一 board。目标机器报告 `hw1.1`，选择 `board-api2-exact`，可以扫描网络、连接 WPA2（包括 AES/TKIP 混合组播密钥的 AP）、获取 DHCP 并通过双向流量测试。
 - 修复了主信道高于 14 的 AP 在 beacon 中携带 DS Parameter Set 时 5 GHz 网络无法被发现的问题。旧解析器会把整个 beacon 判为格式错误，导致受影响的 5 GHz 网络即使扫描访问了对应信道也从不出现。
 - 新增启动时的快速首次扫描。驱动现在以 200 ms 驻留时间扫描 22 个可连接的非 DFS 信道（约 4–5 秒），而不是 38 个信道各 500 ms（约 19 秒）。手动 Scan 仍覆盖全部 38 个信道，包括 DFS。配套应用也会复用驱动已完成的首次扫描，而不是立刻再发起一次完整扫描。
 - 扩展了 WPA2-Personal 安全路径，支持 AES/CCMP pairwise 加密，组密钥可以是 AES/CCMP 或 TKIP。这使得已测试的混合 WPA2 配置可用：该 AP 同时宣告 TKIP 与 CCMP pairwise 套件，并使用 TKIP 组密钥。TKIP pairwise 加密仍不受支持。
@@ -29,17 +29,22 @@ Ath10kMac 是一个实验性的 macOS 内核扩展（kext），面向 Intel x86_
 - 新增并扩展了针对 QCA9377 识别、WPA2 安全套件解析、密钥安装/更新处理和安全诊断的回归测试。
 - 修复了 CE ring 的 DMA 映射：现在会遍历所有 `IODMACommand` 段，只有在这些段在网卡 32 位 DMA 地址范围内连续覆盖完整缓冲区时才接受该 ring。还新增了 ring 分配失败的诊断信息。这解决了测试系统恢复过程中观察到的 64 KiB ring 只得到 4 KiB 段结果的问题。
 - 改进了 Ath10k Connectivity 配套应用：菜单栏连接状态、带动画的连接中指示、可选的 Keychain 密码存储、按优先顺序重连已保存网络、登录时启动，以及一份不包含 Wi-Fi 密码的可复制 AP 安全报告。
+- Ath10k Connectivity 界面支持英文和简体中文，并根据 macOS 系统语言自动选择；WPA2 握手错误和常见驱动错误也会显示为对应语言。
 
-### 重要：为其他 QCA9377 板卡添加支持
+### 其他 QCA9377 板卡
 
-kext 已经匹配 QCA9377 的 PCI ID `144d:4133`。该匹配只会让驱动附着到设备上，并不保证网卡有匹配的 board-data payload。Ath10kMac 在复位后读取芯片版本以选择受支持的硬件候选，然后按精确的 PCI subsystem ID 和芯片版本选择内嵌 payload。
+`Info.plist` 的 `IOPCIMatch` 只按两个 PCI vendor/device 组合附着：QCA9377 `168c:0042`、QCA6174 `168c:003e`；它不是按 subsystem 匹配。subsystem 和芯片版本由 `selectProfile` 在驱动启动后精确匹配。生成器在**构建期**枚举 `board-2.bin` 中所有精确 base API2 key 并编译进 kext；运行时只查表，**不会解析 `board-2.bin`，也不会读取外部固件文件**。
 
-要添加另一块 QCA9377：
+- **subsystem 已在 37 个 QCA9377 key 中，且芯片版本/固件 target 匹配**：同一份构建产物即可使用，不需要为每块板卡单独构建；只有新增 key 后才需要重新构建。
+- **subsystem 不在其中**：把经验证的 board data 加入 `QCA9377/hw1.0/board-2.bin`（或新的源容器），更新 `CHIPS` 中的 `board_container_sha256`，再重新构建。
+- **chip revision 或 firmware target 不同**：在 `CHIPS` 中增加芯片配置，在 `Ath10kHw.hpp` 中增加硬件候选，并提供经验证的 firmware/OTP payload。
+- 新增 board 只代表 payload 可用；在声称支持前，仍需在真实硬件上验证启动、扫描和连接。
 
-1. 保留现有的 Samsung 配置。使用新网卡真实的 subsystem ID，以及来自相应 Qualcomm/Linux 固件集的、针对该板卡验证过的 board data。
-2. 扩展 `scripts/prepare-firmware.py`，校验并将该 board data 打包为独立配置。不要手动编辑生成的 `src/kext/Ath10kPayload.hpp`。
-3. 按精确的 PCI device、subsystem vendor/device、芯片版本和兼容固件 target 注册配置。并在 `tests/test_qca9377_flow.cpp` 中加入配置选择覆盖。如果硅片版本或固件 target 不同，按需添加匹配的硬件候选与经验证的固件/OTP payload。
-4. 不要伪造 subsystem ID，也不要盲目复用 Samsung 校准数据。首次测试请使用已备份的 USB EFI，并在声称支持前验证驱动启动与 Wi-Fi。
+一次构建会打包当前 `board-2.bin` 中所有匹配的 key，因此同一个 kext 可以覆盖多块板卡；运行时不会按板卡重新读取 `board-2.bin`。
+
+如果修改生成器或 profile 匹配逻辑，应在 `tests/test_payload.py` 或 `tests/test_qca9377_flow.cpp` 中补充覆盖。
+
+`variant=` 条目暂不纳入；未匹配的 subsystem 返回 `unavailable`，不会回退到 `board.bin` 或其它板卡的校准数据。
 
 #### 社区其他对 QCA9377 板卡的支持
 
@@ -47,25 +52,66 @@ kext 已经匹配 QCA9377 的 PCI ID `144d:4133`。该匹配只会让驱动附�
 
 ### 硬件与软件验证
 
-本分支的 QCA9377 工作已在以下环境测试：
+本分支仅在以下硬件组合上完成实际验证；其它已枚举 board 只表示 payload 可用，不代表已经过硬件验证。
 
-| 项目 | 目标 |
+| 项目 | 已验证信息 |
 | --- | --- |
 | 笔记本 | Samsung NP800G5M-X06CN |
+| Wi-Fi 芯片 | Qualcomm Atheros QCA9377 |
 | PCI 功能 | `03:00.0` |
 | PCI vendor/device | `168c:0042` |
 | PCI subsystem | `144d:4133` |
 | ACPI 路径 | `PciRoot(0x0)/Pci(0x1D,0x4)/Pci(0x0,0x0)` |
-| 已测试系统 / build | macOS Sequoia 15.7.5，build 24G624 |
-| 固件配置 | `QCA9377/hw1.1-samsung`，芯片版本 `1`，精确 API2 board |
+| 芯片版本 | `1`（hw1.1） |
+| 固件配置 | `QCA9377/hw1.1` |
+| 固件版本 | `WLAN.TF.2.1-00021-QCARMSWP-1` |
+| 测试时 kext 版本 | `1.0.0` |
+| 测试系统 | macOS Sequoia 15.7.5（build 24G624） |
+| 验证范围 | 2.4/5 GHz 扫描、WPA2-Personal、DHCP、双向流量 |
 
-在该配置下，网络扫描、连接和互联网流量已在测试的 2.4 GHz 与 5 GHz 网络上得到确认。一个使用 CCMP/AES pairwise 和 TKIP 组加密的 WPA2-Personal 混合加密网络成功连接。
+精确 board 选择：
+
+```text
+key:       bus=pci,vendor=168c,device=0042,subsystem-vendor=144d,subsystem-device=4133
+selection: board-api2-exact
+sha256:    cb4aa4796ed742722925d82eab92a85d9c400dda05e6f878b492264454b1b81d
+```
+
+在该配置下，网络扫描、连接和互联网流量已在 2.4 GHz 与 5 GHz 网络上确认；一个使用 CCMP/AES pairwise 和 TKIP 组加密的 WPA2-Personal 混合加密网络成功连接。
+
+未验证配置：QCA6174 hw3.2 + subsystem `1028:0310`、QCA9377 hw1.1 + subsystem `1028:1810` 等其它 board 条目只有 payload 和代码路径，尚未在本分支完成硬件验证。
 
 ### 驱动与应用的工作方式
 
 Ath10kMac 负责网卡与 Wi-Fi 连接。macOS 通过一个以太网风格的网络接口看到该连接；驱动不会为该网卡添加 macOS 常规的 Wi-Fi 控制界面。
 
 使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络。其菜单栏菜单可设置为登录时启动应用。Launch at Login 需要 macOS 13 或更高版本。
+
+### 应用多语言支持
+
+Ath10k Connectivity 提供英文和简体中文界面，并根据 macOS 的“语言与地区”设置自动选择：
+
+| 系统首选语言 | 应用显示 |
+| --- | --- |
+| 简体中文（`zh-Hans` / `zh-Hans-CN`） | 简体中文 |
+| 英文（`en` / `en-US`） | 英文 |
+| 其他语言 | 回退到英文 |
+
+本地化资源位于：
+
+- `app/en.lproj/Localizable.strings`
+- `app/zh-Hans.lproj/Localizable.strings`
+
+`make app` 会把这两个目录复制到 `build/Ath10k Connectivity.app/Contents/Resources/`，并在 app 的 `Info.plist` 中设置 `CFBundleDevelopmentRegion=en`。覆盖范围包括主窗口、菜单栏、按钮、状态消息、网络诊断报告，以及 WPA2 握手和常见驱动错误；未知的底层驱动错误仍保留原始错误码，便于诊断。
+
+新增或修改文案时，请同时更新两份 `.strings` 文件，并保持 `%@`、`%u`、`%x` 等格式占位符一致。界面代码通过 `app/Main.mm` 中的 `L(@"...")` 读取文案，然后运行：
+
+```sh
+python3 -m unittest tests.test_app_localization -v
+make app
+```
+
+当前未提供繁体中文 `zh-Hant`；繁体中文系统会回退到英文。
 
 睡眠唤醒后，应用可以重新初始化网卡并重连。Wi-Fi 关联在睡眠期间不会保持（WoWLAN 未实现）。
 
@@ -80,7 +126,7 @@ Ath10kMac 负责网卡与 Wi-Fi 连接。macOS 通过一个以太网风格的网
 | 强制 Protected Management Frames（PMF / 802.11w） | 不支持 |
 | TKIP pairwise 加密 | 不支持 |
 | WPA/WPA2 Enterprise / EAP | 不支持 |
-| DFS 信道 | 不支持 |
+| DFS 信道 | 由 `Ath10kStationDFS` 控制；默认开启，但 DFS 连接与雷达行为未在本分支验证 |
 | 接入点/主机模式、AirDrop 与 AWDL | 不支持 |
 
 安全支持是有意受限的。要求 WPA3、PMF、TKIP pairwise 或企业级认证的路由器将无法连接。可选 PMF 行为尚未广泛测试。
@@ -110,10 +156,29 @@ make kext
 make app
 ```
 
-固件准备与 kext 符号检查会在构建中执行。输出：
+`make kext` 会执行固件准备与 kext 符号检查；`make app` 只构建配套应用。输出：
 
 - Kext: `build/out/Ath10kMac.kext`
 - App: `build/Ath10k Connectivity.app`
+
+kext 的 `Info.plist` 模板位于 `templates/Ath10kMac.kext/Contents/Info.plist`；`make kext` 会把它复制到 `build/out/Ath10kMac.kext`。
+
+GitHub Actions 会在 PR、分支 push（包括 PR 合并后的 main）和手动运行时同时构建 kext 与 app，并上传包含两者的 zip。
+
+固件源目录按芯片/硬件版本组织：
+
+```text
+firmware/
+├── QCA6174/hw3.0/                 # 上游固件容器与 notice
+└── QCA9377/hw1.0/
+```
+
+构建生成的文件（不要手改）：
+
+- `src/kext/Ath10kPayload.hpp`：已提交，构建会重新生成
+- `build/firmware-report.json`：不提交，仅本地生成
+
+`QCA6174/hw3.0` 与 `QCA9377/hw1.0` 对应 Linux `firmwareDirectory`。生成器枚举所有精确 base API2 条目，把相同 board payload 去重，并让每个芯片只保留一份 firmware/OTP；构建不再需要 `prepared/` 中间目录。来源与哈希见各芯片目录的 `PROVENANCE.json`，生成统计见 `build/firmware-report.json`。
 
 ### 使用 OpenCore 测试
 
@@ -154,7 +219,7 @@ sudo sh scripts/test-runtime.sh > ~/Desktop/ath10k-runtime.txt
 
 本仓库中的 Ath10kMac 项目代码以 **GNU General Public License v3.0（GPL-3.0）** 发布。见仓库根目录的 [LICENSE](LICENSE)。第三方文件与捆绑资源可能有单独的条款。
 
-QCA9377 固件按 Qualcomm Atheros 的独立条款分发，并包含附加声明。再分发固件前，请阅读 [固件许可证](firmware/LICENSE.QualcommAtheros_ath10k)、[固件声明](firmware/QCA9377/hw1.0/notice_ath10k_firmware-6.txt) 与 [来源记录](firmware/QCA9377/hw1.0/PROVENANCE.json)。准备好的固件 payload 源自这些文件；根目录的 GPL 许可不能替代它们的条款。
+QCA6174 与 QCA9377 固件按 Qualcomm Atheros 的独立条款分发，并包含附加声明。再分发固件前，请阅读 [固件许可证](firmware/LICENSE.QualcommAtheros_ath10k)、[QCA6174 固件声明](firmware/QCA6174/hw3.0/notice_ath10k_firmware-6.txt)、[QCA6174 来源记录](firmware/QCA6174/hw3.0/PROVENANCE.json)、[QCA9377 固件声明](firmware/QCA9377/hw1.0/notice_ath10k_firmware-6.txt) 与 [QCA9377 来源记录](firmware/QCA9377/hw1.0/PROVENANCE.json)。内嵌的固件 payload 源自这些文件；根目录的 GPL 许可不能替代它们的条款。
 
 MacKernelSDK 以 Git 子模块形式包含，并保留其上游项目提供的许可。条款见 [Acidanthera/MacKernelSDK](https://github.com/acidanthera/MacKernelSDK)。
 
@@ -170,18 +235,18 @@ Ath10kMac is an experimental macOS kernel extension (kext) for Qualcomm Atheros 
 
 This branch documents and extends support for the QCA9377 card in the Samsung NP800G5M-X06CN. A successful build only means the code compiles; it does not prove that Wi-Fi works on other card revisions, laptops, macOS versions, or routers.
 
-### Build Artifacts
+### Build Outputs
 
-Current local build artifacts (Intel x86_64):
+`make kext` / `make app` produce local build outputs (Intel x86_64, not committed):
 
-- **Kext**: [Ath10kMac.kext](build/out/Ath10kMac.kext)
-- **App**: [Ath10k Connectivity.app](build/Ath10k%20Connectivity.app)
+- **Kext**: `build/out/Ath10kMac.kext`
+- **App**: `build/Ath10k Connectivity.app`
 
-These directories are the output of local `make kext` / `make app` runs, not GitHub release packages. The driver is still experimental. For first-time testing, use a recoverable USB EFI; do not replace a working built-in EFI directly.
+These paths are local build results, not GitHub release packages. The driver is still experimental. For first-time testing, use a recoverable USB EFI; do not replace a working built-in EFI directly.
 
 ### Changes in This Branch
 
-- Added a QCA9377 board-data configuration for subsystem **144d:4133** (Samsung NP800G5M-X06CN). It uses a precisely verified API2 entry from a `board-2.bin` (8124 bytes, SHA-256 `cb4aa4796ed742722925d82eab92a85d9c400dda05e6f878b492264454b1b81d`). The target machine reports `hw1.1`, selects `board-api2-exact`, and can scan networks, connect to WPA2 (including APs with AES/TKIP mixed group ciphers), obtain DHCP, and pass bidirectional traffic tests.
+- Added QCA9377 subsystem **144d:4133** (Samsung NP800G5M-X06CN) support and replaced per-profile firmware packaging with build-time enumeration of exact API2 board entries: 65 QCA6174 hw3.2 keys / 27 unique payloads and 37 QCA9377 hw1.1 keys / 7 unique payloads, for 102 generated profiles and 34 unique boards. The target machine reports `hw1.1`, selects `board-api2-exact`, and can scan networks, connect to WPA2 (including APs with AES/TKIP mixed group ciphers), obtain DHCP, and pass bidirectional traffic tests.
 - Fixed 5 GHz networks not being discovered when an AP on a primary channel above 14 carried a DS Parameter Set in its beacon. The old parser rejected the entire beacon as malformed, so affected 5 GHz networks never appeared even if the corresponding channel was scanned.
 - Added a fast initial scan at startup. The driver now scans 22 connectable non-DFS channels with a 200 ms dwell time (about 4–5 seconds) instead of 38 channels at 500 ms each (about 19 seconds). A manual Scan still covers all 38 channels, including DFS. The companion app also reuses the driver's completed initial scan instead of immediately starting another full scan.
 - Extended the WPA2-Personal security path to support AES/CCMP pairwise encryption with either AES/CCMP or TKIP group ciphers. This makes the tested mixed WPA2 configuration work: the AP advertises both TKIP and CCMP pairwise suites and uses a TKIP group key. TKIP pairwise encryption remains unsupported.
@@ -189,17 +254,22 @@ These directories are the output of local `make kext` / `make app` runs, not Git
 - Added and extended regression tests covering QCA9377 identification, WPA2 security suite parsing, key installation/update handling, and security diagnostics.
 - Fixed DMA mapping for CE rings: all `IODMACommand` segments are now walked, and a ring is accepted only when those segments contiguously cover the full buffer within the card's 32-bit DMA address range. Also added diagnostics for ring allocation failures. This resolves an issue seen during system restore on the test machine, where a 64 KiB ring received only a 4 KiB segment result.
 - Improved the Ath10k Connectivity companion app: menu bar connection status, an animated connecting indicator, optional Keychain password storage, priority-ordered reconnection to saved networks, launch at login, and a copyable AP security report that excludes Wi-Fi passwords.
+- The Ath10k Connectivity UI is available in English and Simplified Chinese and follows the macOS system language; WPA2 handshake failures and common driver errors are localized as well.
 
-### Important: Adding Support for Other QCA9377 Boards
+### Other QCA9377 Boards
 
-The kext already matches the QCA9377 PCI ID `144d:4133`. That match only lets the driver attach to the device; it does not guarantee that the card has a matching board-data payload. After reset, Ath10kMac reads the chip version to select supported hardware candidates, then selects an embedded payload by exact PCI subsystem ID and chip version.
+The `IOPCIMatch` entries in `Info.plist` attach only to two PCI vendor/device pairs: QCA9377 `168c:0042` and QCA6174 `168c:003e`; they do not match by subsystem. After reset, `selectProfile` matches subsystem and chip revision exactly. The generator enumerates every exact base API2 key in `board-2.bin` at **build time** and compiles the table into the kext. At runtime the driver only performs a table lookup; it does **not** parse `board-2.bin` or read external firmware files.
 
-To add another QCA9377:
+- **Subsystem already among the 37 QCA9377 keys, with matching chip revision and firmware target**: the same build artifact works; no per-board build is required. Rebuild only after adding a new key.
+- **Subsystem missing**: add verified board data to `QCA9377/hw1.0/board-2.bin` (or a new source container), update `board_container_sha256` in `CHIPS`, and rebuild.
+- **Different chip revision or firmware target**: add a chip configuration in `CHIPS`, a hardware candidate in `Ath10kHw.hpp`, and verified firmware/OTP payloads.
+- A new board only means the payload is available; validate boot, scan, and connection on real hardware before claiming support.
 
-1. Keep the existing Samsung configuration. Use the new card's real subsystem ID and board data verified for that board from the corresponding Qualcomm/Linux firmware set.
-2. Extend `scripts/prepare-firmware.py` to validate and package that board data as a separate configuration. Do not manually edit the generated `src/kext/Ath10kPayload.hpp`.
-3. Register the configuration with the exact PCI device, subsystem vendor/device, chip version, and a compatible firmware target. Add a configuration-selection override in `tests/test_qca9377_flow.cpp`. If the silicon version or firmware target differs, add matching hardware candidates and verified firmware/OTP payloads as needed.
-4. Do not fake subsystem IDs, and do not blindly reuse Samsung calibration data. For first-time testing, use a backed-up USB EFI and verify driver startup and Wi-Fi before claiming support.
+One build embeds every matching key from the current `board-2.bin`, so a single kext covers multiple boards; runtime does not re-read `board-2.bin` per board.
+
+If the generator or profile matching logic changes, add coverage in `tests/test_payload.py` or `tests/test_qca9377_flow.cpp`.
+
+`variant=` entries are not included; unmatched subsystems return `unavailable` and never fall back to `board.bin` or another board's calibration data.
 
 #### Other Community Support for QCA9377 Boards
 
@@ -207,25 +277,66 @@ To add another QCA9377:
 
 ### Hardware and Software Validation
 
-The QCA9377 work in this branch has been tested in the following environment:
+This branch has been hardware-validated only on the following configuration; other enumerated boards only mean the payload is available, not that they have been validated.
 
-| Item | Target |
+| Item | Verified information |
 | --- | --- |
 | Laptop | Samsung NP800G5M-X06CN |
+| Wi-Fi chip | Qualcomm Atheros QCA9377 |
 | PCI function | `03:00.0` |
 | PCI vendor/device | `168c:0042` |
 | PCI subsystem | `144d:4133` |
 | ACPI path | `PciRoot(0x0)/Pci(0x1D,0x4)/Pci(0x0,0x0)` |
-| Tested system / build | macOS Sequoia 15.7.5, build 24G624 |
-| Firmware configuration | `QCA9377/hw1.1-samsung`, chip version `1`, exact API2 board |
+| Chip revision | `1` (hw1.1) |
+| Firmware configuration | `QCA9377/hw1.1` |
+| Firmware version | `WLAN.TF.2.1-00021-QCARMSWP-1` |
+| Kext version at test time | `1.0.0` |
+| Tested system | macOS Sequoia 15.7.5 (build 24G624) |
+| Validation scope | 2.4/5 GHz scan, WPA2-Personal, DHCP, bidirectional traffic |
 
-For this configuration, network scanning, connection, and internet traffic have been confirmed on the tested 2.4 GHz and 5 GHz networks. A WPA2-Personal mixed-security network using CCMP/AES pairwise and TKIP group encryption connected successfully.
+Exact board selection:
+
+```text
+key:       bus=pci,vendor=168c,device=0042,subsystem-vendor=144d,subsystem-device=4133
+selection: board-api2-exact
+sha256:    cb4aa4796ed742722925d82eab92a85d9c400dda05e6f878b492264454b1b81d
+```
+
+For this configuration, scanning, connection, and internet traffic were confirmed on 2.4 GHz and 5 GHz networks; a WPA2-Personal mixed-security network using CCMP/AES pairwise and TKIP group encryption connected successfully.
+
+Not validated: other board entries such as QCA6174 hw3.2 + subsystem `1028:0310` and QCA9377 hw1.1 + subsystem `1028:1810` have payloads and code paths but have not been hardware-validated in this branch.
 
 ### How the Driver and App Work
 
 Ath10kMac handles the card and the Wi-Fi connection. macOS sees that connection as an Ethernet-style network interface; the driver does not add macOS's usual Wi-Fi control interface for the card.
 
 Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Its menu bar menu can be set to launch the app at login. Launch at Login requires macOS 13 or later.
+
+### App Localization
+
+Ath10k Connectivity ships with English and Simplified Chinese UI and follows the macOS Language & Region setting:
+
+| System preference | App UI |
+| --- | --- |
+| Simplified Chinese (`zh-Hans` / `zh-Hans-CN`) | Simplified Chinese |
+| English (`en` / `en-US`) | English |
+| Any other language | English fallback |
+
+Localization resources live at:
+
+- `app/en.lproj/Localizable.strings`
+- `app/zh-Hans.lproj/Localizable.strings`
+
+`make app` copies both directories into `build/Ath10k Connectivity.app/Contents/Resources/` and sets `CFBundleDevelopmentRegion=en` in the app's `Info.plist`. Coverage includes the main window, menu bar, buttons, status messages, the network diagnostics report, WPA2 handshake failures, and common driver errors; unknown low-level driver errors keep their original codes for diagnostics.
+
+When adding or changing UI text, update both `.strings` files and keep format placeholders such as `%@`, `%u`, and `%x` consistent. UI code reads strings through `L(@"...")` in `app/Main.mm`, then run:
+
+```sh
+python3 -m unittest tests.test_app_localization -v
+make app
+```
+
+Traditional Chinese (`zh-Hant`) is not bundled and falls back to English.
 
 After sleep and wake, the app can reinitialize the card and reconnect. Wi-Fi association is not maintained during sleep (WoWLAN is not implemented).
 
@@ -240,7 +351,7 @@ After sleep and wake, the app can reinitialize the card and reconnect. Wi-Fi ass
 | Required Protected Management Frames (PMF / 802.11w) | Not supported |
 | TKIP pairwise encryption | Not supported |
 | WPA/WPA2 Enterprise / EAP | Not supported |
-| DFS channels | Not supported |
+| DFS channels | Controlled by `Ath10kStationDFS`; enabled by default, but DFS connection and radar behavior have not been validated in this branch |
 | Access point / host mode, AirDrop, and AWDL | Not supported |
 
 Security support is intentionally limited. Routers requiring WPA3, PMF, TKIP pairwise, or enterprise authentication will not connect. Optional PMF behavior is not widely tested.
@@ -270,10 +381,29 @@ make kext
 make app
 ```
 
-Firmware preparation and kext symbol checks run as part of the build. Outputs:
+`make kext` runs firmware preparation and kext symbol checks; `make app` builds only the companion app. Outputs:
 
 - Kext: `build/out/Ath10kMac.kext`
 - App: `build/Ath10k Connectivity.app`
+
+The kext `Info.plist` template lives at `templates/Ath10kMac.kext/Contents/Info.plist`; `make kext` copies it into `build/out/Ath10kMac.kext`.
+
+GitHub Actions builds both the kext and app on pull requests, branch pushes (including merges to main), and manual runs, then uploads a zip containing both.
+
+Firmware source directories are organized by chip/hardware revision:
+
+```text
+firmware/
+├── QCA6174/hw3.0/                 # upstream containers and notice
+└── QCA9377/hw1.0/
+```
+
+Generated files (never hand-edit):
+
+- `src/kext/Ath10kPayload.hpp`: committed; regenerated by the build
+- `build/firmware-report.json`: untracked; local only
+
+`QCA6174/hw3.0` and `QCA9377/hw1.0` mirror the Linux `firmwareDirectory`. The generator enumerates every exact base API2 entry, stores identical board payloads once, and keeps one firmware/OTP copy per chip; the build no longer needs a `prepared/` intermediate directory. See each chip directory's `PROVENANCE.json` for source hashes and `build/firmware-report.json` for generated counts.
 
 ### Testing with OpenCore
 
@@ -314,7 +444,7 @@ The script samples Ath10kMac runtime state, reads recent kernel logs, and record
 
 The Ath10kMac project code in this repository is released under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) at the repository root. Third-party files and bundled resources may carry separate terms.
 
-The QCA9377 firmware is distributed under Qualcomm Atheros' own terms and includes additional notices. Read the [firmware license](firmware/LICENSE.QualcommAtheros_ath10k), the [firmware notice](firmware/QCA9377/hw1.0/notice_ath10k_firmware-6.txt), and the [provenance record](firmware/QCA9377/hw1.0/PROVENANCE.json) before redistributing firmware. The prepared firmware payloads derive from these files; the GPL license at the root does not replace their terms.
+The QCA6174 and QCA9377 firmware images are distributed under Qualcomm Atheros' own terms and include additional notices. Read the [firmware license](firmware/LICENSE.QualcommAtheros_ath10k), the [QCA6174 firmware notice](firmware/QCA6174/hw3.0/notice_ath10k_firmware-6.txt), the [QCA6174 provenance record](firmware/QCA6174/hw3.0/PROVENANCE.json), the [QCA9377 firmware notice](firmware/QCA9377/hw1.0/notice_ath10k_firmware-6.txt), and the [QCA9377 provenance record](firmware/QCA9377/hw1.0/PROVENANCE.json) before redistributing firmware. The embedded firmware payloads derive from these files; the GPL license at the root does not replace their terms.
 
 MacKernelSDK is included as a Git submodule and keeps the license provided by its upstream project. See [Acidanthera/MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) for terms.
 

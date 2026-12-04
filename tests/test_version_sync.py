@@ -1,0 +1,53 @@
+import plistlib
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+INFO = ROOT / "templates/Ath10kMac.kext/Contents/Info.plist"
+KMOD = ROOT / "src/kext/kmod_info.c"
+USERCLIENT = ROOT / "src/kext/Ath10kUserClient.cpp"
+PCIDEVICE = ROOT / "src/kext/Ath10kPCIDevice.cpp"
+RECOVERY = ROOT / "tests/test_recovery.cpp"
+APP_BUILD = ROOT / "scripts/build-connectivity.sh"
+SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+class VersionSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.info = plistlib.loads(INFO.read_bytes())
+        self.version = self.info["CFBundleVersion"]
+
+    def test_info_plist_is_semver_and_internally_consistent(self):
+        self.assertRegex(self.version, SEMVER)
+        self.assertEqual(self.info["CFBundleShortVersionString"], self.version)
+        self.assertEqual(self.info["OSBundleCompatibleVersion"], self.version)
+
+    def test_kext_sources_use_the_same_version(self):
+        cases = [
+            (KMOD, r'KMOD_EXPLICIT_DECL\([^,]+,\s*"([^"]+)"'),
+            (USERCLIENT, r'strlcpy\(reinterpret_cast<char \*>\(o\.data\+68\),"([^"]+)"'),
+            (PCIDEVICE, r'IOLog\("Ath10kMac: start v([0-9.]+)'),
+            (PCIDEVICE, r'services in ([0-9.]+)\\n'),
+            (PCIDEVICE, r'setProperty\("Ath10kDriverVersion", "([^"]+)"\)'),
+            (RECOVERY, r'response\.data\+68\),"([^"]+)"'),
+        ]
+        for path, pattern in cases:
+            matches = re.findall(pattern, path.read_text(encoding="utf-8"))
+            self.assertTrue(matches, f"version pattern not found in {path}: {pattern}")
+            for found in matches:
+                self.assertEqual(found, self.version, f"stale version in {path}: {found}")
+
+    def test_app_version_is_derived_from_kext_info_plist(self):
+        script = APP_BUILD.read_text(encoding="utf-8")
+        self.assertIn(
+            "plutil -extract CFBundleShortVersionString raw -o - templates/Ath10kMac.kext/Contents/Info.plist",
+            script,
+        )
+        self.assertIn("<key>CFBundleShortVersionString</key><string>${app_version}</string>", script)
+        self.assertIn("<key>CFBundleVersion</key><string>${app_version}</string>", script)
+        self.assertNotRegex(script, r"CFBundle(?:ShortVersionString|Version)</key><string>\d+\.\d+\.\d+")
+
+
+if __name__ == "__main__":
+    unittest.main()

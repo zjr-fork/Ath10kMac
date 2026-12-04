@@ -1,9 +1,11 @@
 # Save as .github/workflows/ath10kmac-release.yml in the kext repository.
-# The Makefile, src/, scripts/, firmware/, and Ath10kMac.kext/ must be at its root.
-# Push v0.0.91 to release the current source; future tags must match its version.
-# Branch pushes, pull requests, and manual branch runs produce build artifacts.
+# The Makefile, src/, scripts/, firmware/, and templates/ must be at its root.
+# Push a tag matching the Info.plist version (for example v1.0.0) to publish a release.
+# Branch pushes (including merged PRs), pull requests, and manual runs build kext and app artifacts.
 
 name: Ath10kMac Build and Release
+
+run-name: Ath10kMac - ${{ github.head_ref || github.ref_name }} - ${{ github.event_name }}
 
 on:
   push:
@@ -25,6 +27,7 @@ defaults:
 
 jobs:
   build:
+    # Keep this job name stable; branch protection may require this check.
     name: Build x86_64 kext
     runs-on: macos-15-intel
     timeout-minutes: 30
@@ -48,6 +51,9 @@ jobs:
           test "$(uname -m)" = "x86_64"
           xcodebuild -version
           xcrun --show-sdk-path
+          xcrun swift --version
+          command -v iconutil
+          command -v codesign
           python3 --version
 
           # Also support source uploads that omit the SDK submodule.
@@ -68,7 +74,7 @@ jobs:
           import re
           from pathlib import Path
 
-          info = plistlib.loads(Path("Ath10kMac.kext/Contents/Info.plist").read_bytes())
+          info = plistlib.loads(Path("templates/Ath10kMac.kext/Contents/Info.plist").read_bytes())
           version = info["CFBundleVersion"]
           if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
               raise SystemExit("CFBundleVersion must use the major.minor.patch format.")
@@ -98,7 +104,13 @@ jobs:
               output.write(f"artifact_name=Ath10kMac-{package_version}-x86_64\n")
           PY
 
-      - name: Build and check kext symbols
+      - name: Verify synchronized kext and app versions
+        run: python3 -m unittest tests.test_version_sync -v
+
+      - name: Build and check kext and app
+        env:
+          SWIFT_MODULE_CACHE_PATH: ${{ runner.temp }}/swift-module-cache
+          CLANG_MODULE_CACHE_PATH: ${{ runner.temp }}/clang-module-cache
         run: |
           set -euo pipefail
           make clean
@@ -107,8 +119,14 @@ jobs:
           xcrun lipo build/out/Ath10kMac.kext/Contents/MacOS/Ath10kMac -verify_arch x86_64
           test "$(xcrun lipo build/out/Ath10kMac.kext/Contents/MacOS/Ath10kMac -archs)" = "x86_64"
           xcrun dwarfdump --uuid build/out/Ath10kMac.kext/Contents/MacOS/Ath10kMac
+          mkdir -p "$SWIFT_MODULE_CACHE_PATH" "$CLANG_MODULE_CACHE_PATH"
+          make app
+          plutil -lint "build/Ath10k Connectivity.app/Contents/Info.plist"
+          codesign --verify --deep --strict --verbose=2 "build/Ath10k Connectivity.app"
+          xcrun lipo "build/Ath10k Connectivity.app/Contents/MacOS/Ath10kConnectivity" -verify_arch x86_64
+          test "$(xcrun lipo "build/Ath10k Connectivity.app/Contents/MacOS/Ath10kConnectivity" -archs)" = "x86_64"
 
-      - name: Package kext, notices, and checksum
+      - name: Package kext, app, notices, and checksum
         env:
           PACKAGE_VERSION: ${{ steps.metadata.outputs.package_version }}
         run: |
@@ -117,7 +135,10 @@ jobs:
           archive="Ath10kMac-${PACKAGE_VERSION}-x86_64.zip"
           mkdir -p "$stage/Licenses" build/dist
           ditto build/out/Ath10kMac.kext "$stage/Ath10kMac.kext"
+          ditto "build/Ath10k Connectivity.app" "$stage/Ath10k Connectivity.app"
           chmod 755 "$stage/Ath10kMac.kext/Contents/MacOS/Ath10kMac"
+          chmod 755 "$stage/Ath10k Connectivity.app/Contents/MacOS/Ath10kConnectivity"
+          codesign --verify --deep --strict "$stage/Ath10k Connectivity.app"
 
           if [[ -f README.md ]]; then
             cp README.md "$stage/README.md"
@@ -129,20 +150,21 @@ jobs:
           done
           cp MacKernelSDK/LICENSE.txt "$stage/Licenses/MacKernelSDK.txt"
           cp firmware/LICENSE.QualcommAtheros_ath10k "$stage/Licenses/"
-          cp firmware/notice_ath10k_firmware-6.txt "$stage/Licenses/QCA6174-firmware-notice.txt"
+          cp firmware/QCA6174/hw3.0/notice_ath10k_firmware-6.txt "$stage/Licenses/QCA6174-firmware-notice.txt"
           cp firmware/QCA9377/hw1.0/notice_ath10k_firmware-6.txt "$stage/Licenses/QCA9377-firmware-notice.txt"
           cp regulatory/LICENSE "$stage/Licenses/wireless-regdb.txt"
 
-          # Record the exact source commit without changing the driver version.
-          printf 'Ath10kMac package: %s\nSource commit: %s\nArchitecture: x86_64\n' \
-            "$PACKAGE_VERSION" "$GITHUB_SHA" > "$stage/BUILD-INFO.txt"
+          # Record the exact repository and source commit without changing the driver version.
+          printf 'Ath10kMac package: %s\nRepository: %s/%s\nSource commit: %s\nArchitecture: x86_64\nComponents: Ath10kMac.kext, Ath10k Connectivity.app\n' \
+            "$PACKAGE_VERSION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "$stage/BUILD-INFO.txt"
           ditto -c -k --norsrc "$stage" "build/dist/$archive"
           (cd build/dist && shasum -a 256 "$archive" > "$archive.sha256")
           unzip -t "build/dist/$archive"
 
           {
             printf '### Ath10kMac %s\n\n' "$PACKAGE_VERSION"
-            printf 'Build and symbol checks completed for x86_64.\n\n'
+            printf 'Build and symbol checks completed for x86_64.\n'
+            printf 'Package includes Ath10kMac.kext and Ath10k Connectivity.app.\n\n'
             printf 'Package: \x60%s\x60\n\n' "$archive"
             cat "build/dist/$archive.sha256"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -198,4 +220,3 @@ jobs:
             --title "Ath10kMac ${PACKAGE_VERSION}" \
             --generate-notes \
             "${options[@]}"
-

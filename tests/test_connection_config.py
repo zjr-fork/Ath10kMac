@@ -13,7 +13,7 @@ class ConnectionConfigTests(unittest.TestCase):
     def test_explicit_configuration_and_disable(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 'Info.plist'
-            p.write_bytes((ROOT / 'Ath10kMac.kext/Contents/Info.plist').read_bytes())
+            p.write_bytes((ROOT / 'templates/Ath10kMac.kext/Contents/Info.plist').read_bytes())
             config.configure(p, 'Rede teste', '02:11:22:33:44:55', 5)
             obj = plistlib.loads(p.read_bytes())
             self.assertEqual(obj['CFBundleIdentifier'], 'br.com.jonasw8.driver.ath10kmac')
@@ -30,7 +30,7 @@ class ConnectionConfigTests(unittest.TestCase):
     def test_invalid_input_does_not_modify_plist(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 'Info.plist'
-            original = (ROOT / 'Ath10kMac.kext/Contents/Info.plist').read_bytes()
+            original = (ROOT / 'templates/Ath10kMac.kext/Contents/Info.plist').read_bytes()
             p.write_bytes(original)
             for ssid, bssid, power in [('', '02:11:22:33:44:55', 10),
                 ('é'*17, '02:11:22:33:44:55', 10), ('TEST', 'ff:ff:ff:ff:ff:ff', 10),
