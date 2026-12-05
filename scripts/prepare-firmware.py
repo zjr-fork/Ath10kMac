@@ -1,27 +1,55 @@
 #!/usr/bin/env python3
-"""Validate ath10k containers; select per-device board/firmware profiles.
+"""Validate ath10k containers and generate per-board embedded profiles.
 
 Formats: Linux v6.12 ath10k/hw.h and core.c. No network or device access.
+Every exact API2 board entry for the supported chips is enumerated, identical
+board payloads are stored once, and firmware/OTP data is shared per chip.
+Only src/kext/Ath10kPayload.hpp is written; no prepared/ directory is needed.
 """
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import struct
 import sys
 
 BOARD_MAGIC = b"QCA-ATH10K-BOARD\0"
 FW_MAGIC = b"QCA-ATH10K\0"
-BOARD_KEY = "bus=pci,vendor=168c,device=003e,subsystem-vendor=1028,subsystem-device=0310"
 BOARD_SIZE = 8124
-QCA9377_BOARD_KEY = "bus=pci,vendor=168c,device=0042,subsystem-vendor=1028,subsystem-device=1810"
-QCA9377_SAMSUNG_BOARD_KEY = "bus=pci,vendor=168c,device=0042,subsystem-vendor=144d,subsystem-device=4133"
-QCA9377_BOARD_SHA256 = "b2713b77c725b0ff81af75c85c3aeba97885d0f40174f715b1e39d5a9d50f4e7"
-QCA9377_SAMSUNG_BOARD_SHA256 = "cb4aa4796ed742722925d82eab92a85d9c400dda05e6f878b492264454b1b81d"
 
-class BoardNotFound(ValueError):
-    """Only a well-formed API2 container without a match allows API1 fallback."""
+QCA6174_DEVICE = "003e"
+QCA9377_DEVICE = "0042"
 
+BOARD_KEY_RE = re.compile(
+    r"^bus=pci,vendor=168c,device=(?P<device>[0-9a-f]{4}),"
+    r"subsystem-vendor=(?P<subvendor>[0-9a-f]{4}),"
+    r"subsystem-device=(?P<subdevice>[0-9a-f]{4})$",
+    re.IGNORECASE,
+)
+
+CHIPS = (
+    {
+        "folder": "firmware/QCA6174/hw3.0",
+        "namespace": "Ath10kPayload",
+        "device": QCA6174_DEVICE,
+        "chip": 10,
+        "profile": "QCA6174/hw3.2",
+        "target": "0x05030000u",
+        "firmware_sha256": "04d3bad5efa3f9fbe3ba53fd3e25fa9b0585ed227eea8111303b4e08861f979d",
+        "board_container_sha256": "66e83dde1c9af535df1fcd17c72971a96a263357300e921b358d35a353227d60",
+    },
+    {
+        "folder": "firmware/QCA9377/hw1.0",
+        "namespace": "Ath10kPayload9377",
+        "device": QCA9377_DEVICE,
+        "chip": 1,
+        "profile": "QCA9377/hw1.1",
+        "target": "0x05020001u",
+        "firmware_sha256": "8f8b002fccfe81d42238f27dd1f56d189604f180bd4772c7c8e75ae1fef16f01",
+        "board_container_sha256": "0fdcc7838f478da81704de88f7b33e28862110c6d5decf7818543f8e37e6cd98",
+    },
+)
 
 
 def ies(data, magic=None):
@@ -44,26 +72,72 @@ def ies(data, magic=None):
         pos += padded
 
 
-def select_board(data, key=BOARD_KEY):
-    matches = []
+def parse_board_entries(data, device):
+    """Return every exact base API2 key for one PCI device, sorted by ID.
+
+    variant= entries are deliberately excluded: the base key is the reviewed
+    calibration entry, while variants require DMI/board-id matching that this
+    milestone does not implement.
+    """
+    entries = []
+    seen_keys = set()
+    seen_pairs = set()
     for tag, block in ies(data, BOARD_MAGIC):
-        if tag != 0:  # normal board, not extended-board IE
+        if tag != 0:
             continue
         names = []
         for subtag, value in ies(block):
             if subtag == 0:
                 names.append(value)
             elif subtag == 1:
-                if key.encode("ascii") in names:
-                    matches.append(value)
+                for name in names:
+                    try:
+                        key = name.decode("ascii")
+                    except UnicodeDecodeError as error:
+                        raise ValueError("board key is not ASCII") from error
+                    match = BOARD_KEY_RE.match(key)
+                    if not match or match.group("device").lower() != device.lower():
+                        continue
+                    if len(value) != BOARD_SIZE:
+                        raise ValueError(f"unsupported board size for {key}: {len(value)}")
+                    normalized = key.lower()
+                    if normalized in seen_keys:
+                        raise ValueError(f"duplicate board key: {key}")
+                    pair = (int(match.group("subvendor"), 16), int(match.group("subdevice"), 16))
+                    if pair in seen_pairs:
+                        raise ValueError(f"duplicate board subsystem: {key}")
+                    seen_keys.add(normalized)
+                    seen_pairs.add(pair)
+                    entries.append({
+                        "key": key,
+                        "subvendor": pair[0],
+                        "subdevice": pair[1],
+                        "data": value,
+                        "sha256": sha(value),
+                    })
                 names = []
-    if not matches:
-        raise BoardNotFound("no exact board match")
-    if len(matches) != 1:
-        raise ValueError(f"expected one exact board match; found {len(matches)}")
-    if len(matches[0]) != BOARD_SIZE:
-        raise ValueError(f"unsupported board size: {len(matches[0])}")
-    return matches[0]
+    if not entries:
+        raise ValueError(f"no exact API2 board entries for device {device}")
+    entries.sort(key=lambda entry: (entry["subvendor"], entry["subdevice"], entry["key"]))
+    return entries
+
+
+def dedupe_board_entries(entries):
+    """Assign a board_index per unique payload; entries keep their own key."""
+    indexes = {}
+    unique = []
+    for entry in entries:
+        index = indexes.get(entry["sha256"])
+        if index is None:
+            index = len(unique)
+            indexes[entry["sha256"]] = index
+            unique.append({
+                "index": index,
+                "sha256": entry["sha256"],
+                "data": entry["data"],
+            })
+        entry["board_index"] = index
+    return unique
 
 
 def parse_firmware(data):
@@ -152,135 +226,183 @@ def parse_segments(image):
     raise ValueError("SGMT DONE marker missing")
 
 
-def prepare_profile(root, folder, namespace, board_key, profile, identity, allow_fallback=False,
-                    outdir_name=None):
+def append_bytes(lines, data):
+    for pos in range(0, len(data), 16):
+        lines.append("    " + ", ".join(f"0x{x:02x}" for x in data[pos:pos + 16]) + ",")
+
+
+def profile_line(spec):
+    ns = spec["namespace"]
+    return (
+        f'    {{{spec["device"]}, 0x{spec["subvendor"]:04x}, 0x{spec["subdevice"]:04x}, '
+        f'{spec["chip"]}, {spec["target"]}, true, '
+        f'{ns}::{spec["key_const"]}, "board-api2-exact", {ns}::{spec["sha_const"]}, '
+        f'{ns}::{spec["board_const"]}, {BOARD_SIZE}u, '
+        f'{ns}::kFirmwareVersion, {ns}::kFirmwareSize, {ns}::kFirmwareSHA256, {ns}::kFirmware, '
+        f'{ns}::kOTPSize, {ns}::kOTPSHA256, {ns}::kOTP, '
+        f'{ns}::kOTPIgnoreResult, {ns}::kSupportsSkipClockInit, '
+        f'{ns}::kFirmwareSegments, {ns}::kFirmwareSegmentCount, '
+        f'{ns}::kFirmwareSegmentDataBytes, {ns}::kFirmwareEntryAddress}},'
+    )
+
+
+def build_chip(root, cfg):
+    folder = root / cfg["folder"]
     board_container = (folder / "board-2.bin").read_bytes()
     fw_container = (folder / "firmware-6.bin").read_bytes()
-    selection = "board-api2-exact"
-    try:
-        board = select_board(board_container, board_key)
-    except BoardNotFound:
-        if not allow_fallback:
-            raise
-        board = (folder / "board.bin").read_bytes()
-        if len(board) != BOARD_SIZE:
-            raise ValueError("invalid API1 fallback board size")
-        selection = "board-api1-fallback"
+    if sha(board_container) != cfg["board_container_sha256"]:
+        raise ValueError(f"{cfg['profile']} board container does not match the reviewed profile")
+    if sha(fw_container) != cfg["firmware_sha256"]:
+        raise ValueError(f"{cfg['profile']} firmware does not match the reviewed profile")
 
     parts, version = parse_firmware(fw_container)
-    if allow_fallback:
-        if sha(fw_container) != "8f8b002fccfe81d42238f27dd1f56d189604f180bd4772c7c8e75ae1fef16f01":
-            raise ValueError("QCA9377 firmware does not match the reviewed profile")
-        if selection == "board-api1-fallback" and sha(board) != "127d35d82edb46278f30c448cbca664d755ff0d5fed57b649959cdbc4208c768":
-            raise ValueError("QCA9377 fallback board does not match the reviewed profile")
-        reviewed_board = {
-            QCA9377_BOARD_KEY: QCA9377_BOARD_SHA256,
-            QCA9377_SAMSUNG_BOARD_KEY: QCA9377_SAMSUNG_BOARD_SHA256,
-        }.get(board_key)
-        if selection == "board-api2-exact" and reviewed_board and sha(board) != reviewed_board:
-            raise ValueError("QCA9377 exact board does not match the reviewed profile")
     segments, entry = parse_segments(parts[3])
-    manifest = {
-        "profile": profile, "board_key": board_key, "board_selection": selection,
-        "board_bytes": len(board), "board_sha256": sha(board),
-        "board_container_sha256": sha(board_container),
-        "firmware_container_sha256": sha(fw_container),
-        "firmware_version": version, "firmware_bytes": len(parts[3]),
-        "firmware_sha256": sha(parts[3]), "otp_bytes": len(parts[4]),
-        "otp_sha256": sha(parts[4]), "wmi_op": 4, "htt_op": 3,
-        "otp_ignore_result_feature": ignore_otp_result(parts),
-        "supports_skip_clock_init_feature": supports_skip_clock_init(parts),
-        "firmware_segments": segments, "firmware_entry_address": entry,
-        "firmware_segment_data_bytes": sum(s['length'] for s in segments),
-        "runtime_policy": "Host Interest + board + OTP + WLAN readback + BMI_DONE + HTC READY + WMI/HTT runtime; verified reset on failure",
+    entries = parse_board_entries(board_container, cfg["device"])
+    unique_boards = dedupe_board_entries(entries)
+
+    ns = cfg["namespace"]
+    lines = [
+        f"namespace {ns} {{",
+        f"static constexpr char kFirmwareVersion[] = {json.dumps(version)};",
+        f"static constexpr UInt32 kFirmwareSize = {len(parts[3])};",
+        f"static constexpr char kFirmwareSHA256[] = {json.dumps(sha(parts[3]))};",
+        f"static constexpr UInt32 kOTPSize = {len(parts[4])};",
+        f"static constexpr char kOTPSHA256[] = {json.dumps(sha(parts[4]))};",
+        f"static constexpr bool kOTPIgnoreResult = {str(ignore_otp_result(parts)).lower()};",
+        f"static constexpr bool kSupportsSkipClockInit = {str(supports_skip_clock_init(parts)).lower()};",
+        "static constexpr UInt8 kFirmware[] = {",
+    ]
+    append_bytes(lines, parts[3])
+    lines += [
+        "};",
+        f'static_assert(sizeof(kFirmware) == kFirmwareSize, "{cfg["profile"]} WLAN payload size");',
+        "static constexpr UInt8 kOTP[] = {",
+    ]
+    append_bytes(lines, parts[4])
+    lines += [
+        "};",
+        f'static_assert(sizeof(kOTP) == kOTPSize, "{cfg["profile"]} OTP payload size");',
+        "static constexpr Ath10kPayload::FirmwareSegment kFirmwareSegments[] = {",
+    ]
+    for segment in segments:
+        lines.append(f"    {{0x{segment['address']:08x}u, {segment['offset']}u, {segment['length']}u}},")
+    lines += [
+        "};",
+        f"static constexpr UInt32 kFirmwareSegmentCount = {len(segments)};",
+        f"static constexpr UInt32 kFirmwareSegmentDataBytes = {sum(s['length'] for s in segments)};",
+        f"static constexpr UInt32 kFirmwareEntryAddress = 0x{entry:08x}u;",
+    ]
+    for board in unique_boards:
+        index = board["index"]
+        lines.append(f"static constexpr UInt8 kBoard{index}[] = {{")
+        append_bytes(lines, board["data"])
+        lines += [
+            "};",
+            f'static_assert(sizeof(kBoard{index}) == {BOARD_SIZE}, "{cfg["profile"]} board size");',
+            f"static constexpr char kBoardSHA{index}[] = {json.dumps(board['sha256'])};",
+        ]
+    for index, entry_value in enumerate(entries):
+        lines.append(f"static constexpr char kBoardKey{index}[] = {json.dumps(entry_value['key'])};")
+    lines += ["}", ""]
+
+    specs = []
+    for index, entry_value in enumerate(entries):
+        specs.append({
+            "namespace": ns,
+            "device": f"0x{cfg['device']}",
+            "subvendor": entry_value["subvendor"],
+            "subdevice": entry_value["subdevice"],
+            "chip": cfg["chip"],
+            "target": cfg["target"],
+            "profile": cfg["profile"],
+            "key": entry_value["key"],
+            "sha256": entry_value["sha256"],
+            "board_index": entry_value["board_index"],
+            "key_const": f"kBoardKey{index}",
+            "sha_const": f"kBoardSHA{entry_value['board_index']}",
+            "board_const": f"kBoard{entry_value['board_index']}",
+        })
+
+    chip_report = {
+        "profile": cfg["profile"],
+        "device": f"0x{cfg['device']}",
+        "chip": cfg["chip"],
+        "firmware_version": version,
+        "firmware_bytes": len(parts[3]),
+        "otp_bytes": len(parts[4]),
+        "segments": len(segments),
+        "board_keys": len(entries),
+        "unique_boards": len(unique_boards),
     }
-    header = ["// Generated by scripts/prepare-firmware.py. Do not edit.",
-              "#pragma once", "#include <IOKit/IOTypes.h>", f"namespace {namespace} {{",
-              f"static constexpr char kBoardKey[] = {json.dumps(board_key)};",
-              f"static constexpr char kBoardSHA256[] = {json.dumps(sha(board))};",
-              f"static constexpr char kFirmwareVersion[] = {json.dumps(version)};",
-              f"static constexpr UInt32 kFirmwareSize = {len(parts[3])};",
-              f"static constexpr char kFirmwareSHA256[] = {json.dumps(sha(parts[3]))};",
-              f"static constexpr UInt32 kOTPSize = {len(parts[4])};",
-              f"static constexpr char kOTPSHA256[] = {json.dumps(sha(parts[4]))};",
-              f"static constexpr bool kOTPIgnoreResult = {str(ignore_otp_result(parts)).lower()};",
-              f"static constexpr bool kSupportsSkipClockInit = {str(supports_skip_clock_init(parts)).lower()};",
-              f"static constexpr char kBoardSelection[] = {json.dumps(selection)};",
-              "static constexpr UInt8 kBoard[] = {"]
-    for pos in range(0, len(board), 16):
-        header.append("    " + ", ".join(f"0x{x:02x}" for x in board[pos:pos + 16]) + ",")
-    header += ["};", "static_assert(sizeof(kBoard) == 8124, \"QCA6174 board size\");",
-               "static constexpr UInt8 kOTP[] = {"]
-    for pos in range(0, len(parts[4]), 16):
-        header.append("    " + ", ".join(f"0x{x:02x}" for x in parts[4][pos:pos + 16]) + ",")
-    header += ["};", "static_assert(sizeof(kOTP) == kOTPSize, \"OTP payload size\");",
-               "static constexpr UInt8 kFirmware[] = {"]
-    for pos in range(0, len(parts[3]), 16):
-        header.append("    " + ", ".join(f"0x{x:02x}" for x in parts[3][pos:pos + 16]) + ",")
-    header += ["};", "static_assert(sizeof(kFirmware) == kFirmwareSize, \"WLAN payload size\");",
-               "// FirmwareSegment is defined by Ath10kPayloadProfile.hpp.",
-               "static constexpr Ath10kPayload::FirmwareSegment kFirmwareSegments[] = {"]
-    for s in segments:
-        header.append(f"    {{0x{s['address']:08x}u, {s['offset']}u, {s['length']}u}},")
-    header += ["};", f"static constexpr UInt32 kFirmwareSegmentCount = {len(segments)};",
-               f"static constexpr UInt32 kFirmwareSegmentDataBytes = {sum(s['length'] for s in segments)};",
-               f"static constexpr UInt32 kFirmwareEntryAddress = 0x{entry:08x}u;", "}", ""]
-    if outdir_name is None:
-        outdir_name = "QCA9377" if allow_fallback else ""
-    outdir = root / "firmware/prepared" / outdir_name
-    outputs = {
-        outdir / "board.bin": board,
-        outdir / "otp.bin": parts[4],
-        outdir / "firmware-image.bin": parts[3],
-        outdir / "manifest.json": (json.dumps(manifest, indent=2) + "\n").encode(),
+    return lines, specs, chip_report
+
+
+def build_outputs(root):
+    header = [
+        "// Generated by scripts/prepare-firmware.py. Do not edit.",
+        "#pragma once",
+        '#include "Ath10kPayloadProfile.hpp"',
+    ]
+    specs = []
+    chips = []
+    for cfg in CHIPS:
+        lines, chip_specs, chip_report = build_chip(root, cfg)
+        header.extend(lines)
+        specs.extend(chip_specs)
+        chips.append(chip_report)
+
+    header += [
+        "namespace Ath10kPayload {",
+        "static constexpr Profile kProfiles[] = {",
+    ]
+    header.extend(profile_line(spec) for spec in specs)
+    header += [
+        "};",
+        "static constexpr Profile kUnavailable = {};",
+        "const Profile &selectProfile(UInt16 vendor, UInt16 device, UInt16 subvendor, UInt16 subdevice, UInt8 chip) {",
+        "    if (vendor == 0x168c) for (const auto &p : kProfiles)",
+        "        if (p.device == device && p.subvendor == subvendor && p.subdevice == subdevice && p.chip == chip) return p;",
+        "    return kUnavailable;",
+        "}",
+        "}",
+    ]
+
+    boards = []
+    for spec in specs:
+        boards.append({
+            "profile": spec["profile"],
+            "key": spec["key"],
+            "subvendor": f"0x{spec['subvendor']:04x}",
+            "subdevice": f"0x{spec['subdevice']:04x}",
+            "sha256": spec["sha256"],
+            "board_index": spec["board_index"],
+        })
+    report = {
+        "profiles": len(specs),
+        "unique_boards": sum(chip["unique_boards"] for chip in chips),
+        "chips": chips,
+        "boards": boards,
     }
-    dev, subvendor, subdevice, chip, target = identity
-    profile_line = (f"    {{{dev}, {subvendor}, {subdevice}, {chip}, {target}, "
-        f"true, {namespace}::kBoardKey, {namespace}::kBoardSelection, "
-        f"{namespace}::kBoardSHA256, {namespace}::kBoard, sizeof({namespace}::kBoard), "
-        f"{namespace}::kFirmwareVersion, {namespace}::kFirmwareSize, {namespace}::kFirmwareSHA256, "
-        f"{namespace}::kFirmware, {namespace}::kOTPSize, {namespace}::kOTPSHA256, {namespace}::kOTP, "
-        f"{namespace}::kOTPIgnoreResult, {namespace}::kSupportsSkipClockInit, "
-        f"{namespace}::kFirmwareSegments, {namespace}::kFirmwareSegmentCount, "
-        f"{namespace}::kFirmwareSegmentDataBytes, {namespace}::kFirmwareEntryAddress}},")
-    print(f"Prepared {profile}: {selection} ({len(board)} bytes); firmware {version}; OTP {len(parts[4])} bytes")
-    return outputs, header, profile_line
+    return "\n".join(header) + "\n", report
 
 
 def prepare(root):
-    outputs = {}
-    header = ['// Generated by scripts/prepare-firmware.py. Do not edit.',
-              '#pragma once', '#include "Ath10kPayloadProfile.hpp"']
-    entries = []
-    profiles = [
-        (root / 'firmware', 'Ath10kPayload', BOARD_KEY, 'QCA6174/hw3.2',
-         ('0x003e', '0x1028', '0x0310', '10', '0x05030000u'), False),
-        (root / 'firmware/QCA9377/hw1.0', 'Ath10kPayload9377', QCA9377_BOARD_KEY, 'QCA9377/hw1.1',
-         ('0x0042', '0x1028', '0x1810', '1', '0x05020001u'), True),
-        (root / 'firmware/QCA9377/hw1.0', 'Ath10kPayload9377Samsung', QCA9377_SAMSUNG_BOARD_KEY,
-         'QCA9377/hw1.1-samsung', ('0x0042', '0x144d', '0x4133', '1', '0x05020001u'), True,
-         'QCA9377-144d-4133'),
-    ]
-    for args in profiles:
-        files, lines, entry = prepare_profile(root, *args)
-        outputs.update(files)
-        header.extend(lines)
-        entries.append(entry)
-    header += ['namespace Ath10kPayload {', 'static constexpr Profile kProfiles[] = {', *entries, '};',
-               'static constexpr Profile kUnavailable = {};',
-               'const Profile &selectProfile(UInt16 vendor, UInt16 device, UInt16 subvendor, UInt16 subdevice, UInt8 chip) {',
-               '    if (vendor == 0x168c) for (const auto &p : kProfiles)',
-               '        if (p.device == device && p.subvendor == subvendor && p.subdevice == subdevice && p.chip == chip) return p;',
-               '    return kUnavailable;', '}', '}']
-    outputs[root / 'src/kext/Ath10kPayload.hpp'] = ('\n'.join(header) + '\n').encode()
-    # All profiles validated before any output is written; build aborts on failure.
-    for path, content in outputs.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.read_bytes() == content:
-            continue
-        tmp = path.with_name(path.name + '.tmp')
-        tmp.write_bytes(content)
+    text, report = build_outputs(root)
+    path = root / "src/kext/Ath10kPayload.hpp"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists() or path.read_text(encoding="utf-8") != text:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
         tmp.replace(path)
+    report_path = root / "build/firmware-report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    for chip in report["chips"]:
+        print(f"Prepared {chip['profile']}: {chip['board_keys']} board keys, "
+              f"{chip['unique_boards']} unique payloads; firmware {chip['firmware_version']}; "
+              f"OTP {chip['otp_bytes']} bytes")
+    print(f"Embedded profiles: {report['profiles']}; unique boards: {report['unique_boards']}; "
+          f"header: {path}")
 
 
 if __name__ == "__main__":

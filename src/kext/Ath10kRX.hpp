@@ -3,8 +3,18 @@
 
 namespace Ath10k {
 static constexpr UInt32 kRXAssemblyBytes=16384+300,kRXBatchBytes=16384,kRXSubframes=192;
+inline const char *rxDropName(ConnectionState::RxDrop reason){
+    const char *names[]={"status","integrity","length","peer","decap","aggregate",
+        "security","replay","key","plaintext","allocation","port","eapol",
+        "fragment","duplicate"};
+    return static_cast<UInt32>(reason)<static_cast<UInt32>(ConnectionState::DropCount)?
+        names[static_cast<UInt32>(reason)]:"unknown";
+}
 inline void rxDrop(ConnectionState &s,ConnectionState::RxDrop reason){
     ++s.rxDropped;++s.rxReasons[reason];s.rxLastReason=reason;
+    ATH10K_LOG_WARN_RL("rx",256,"drop reason=%s dropped=%u stage=%u security=%u channel=%u",
+        rxDropName(reason),s.rxDropped,static_cast<UInt32>(s.stage),s.securityPhase,
+        s.operatingChannel);
 }
 // All MSDUs in one MPDU are validated before the first one is delivered.
 // Compact storage avoids a 192*1514 array on the kernel stack.

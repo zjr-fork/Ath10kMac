@@ -53,8 +53,17 @@ void Ath10kPCIDevice::requestPowerEvent(Ath10k::PowerEvent event)
     // Block new filter/timer/output work before waiting for the hardware gate.
     // The priority root notification does not return until existing work and
     // verified IRQ/reset quiescence finish, while PCI is still powered.
-    if(_wmiWorkLoop)_wmiWorkLoop->runAction(controlPowerState,this,
-        reinterpret_cast<void *>(static_cast<uintptr_t>(event)));
+    if(_wmiWorkLoop){
+        const IOReturn result=_wmiWorkLoop->runAction(controlPowerState,this,
+            reinterpret_cast<void *>(static_cast<uintptr_t>(event)));
+        if(result!=kIOReturnSuccess)
+            ATH10K_LOG_ERROR("power","event-dispatch-failed event=%u result=0x%x suspended=%u runtime-active=%u power-block=%u",
+                static_cast<UInt32>(event),static_cast<unsigned>(result),_systemSuspended,
+                _wmiLive.active,powerIOBlocked());
+    }else{
+        ATH10K_LOG_ERROR("power","event-dispatch-no-workloop event=%u suspended=%u runtime-active=%u power-block=%u",
+            static_cast<UInt32>(event),_systemSuspended,_wmiLive.active,powerIOBlocked());
+    }
 }
 IOReturn Ath10kPCIDevice::controlPowerState(OSObject *owner,void *argument,void *,void *,void *)
 {

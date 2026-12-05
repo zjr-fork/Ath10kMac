@@ -25,12 +25,12 @@ int main(){
     d.releaseWMIRuntime();
     Ath10k::WMIBSSCache c;
     auto hidden=beacon({});Ath10k::recordWMIBSS(c,hidden.data(),hidden.size(),1,20,0);
-    assert(c.count==1 && c.entries[0].hidden);
+    assert(!c.count && c.hiddenDropped==1);
     auto probe=beacon({'N','a','m','e'});probe[0]=0x50;
     Ath10k::recordWMIBSS(c,probe.data(),probe.size(),1,30,0);
     assert(!c.entries[0].hidden && c.entries[0].ssidLength==4 && c.probeResponses==1);
     Ath10k::recordWMIBSS(c,hidden.data(),hidden.size(),1,31,0);
-    assert(!c.entries[0].hidden && !memcmp(c.entries[0].ssid,"Name",4));
+    assert(c.count==1 && !c.entries[0].hidden && !memcmp(c.entries[0].ssid,"Name",4) && c.hiddenDropped==2);
     for(unsigned n=2;n<=65;++n){auto f=beacon({'X'},n);Ath10k::recordWMIBSS(c,f.data(),f.size(),1,1,0);}
     assert(c.count==64 && c.overflow==1);
     for(unsigned size=0;size<38;++size){
@@ -115,6 +115,24 @@ int main(){
     auto max=beacon(std::vector<UInt8>(32,0xff),2);
     Ath10k::recordWMIBSS(binary,max.data(),max.size(),1,1,0);
     Ath10k::formatWMISSID(binary.entries[1],display);assert(strlen(display)==128);
+    // Entries are ordered strongest-first; an update promotes the entry.
+    Ath10k::WMIBSSCache ordered;
+    auto weak=beacon({'W'},3),strong=beacon({'S'},4);
+    Ath10k::recordWMIBSS(ordered,weak.data(),weak.size(),1,10,0);
+    Ath10k::recordWMIBSS(ordered,strong.data(),strong.size(),1,50,0);
+    assert(ordered.count==2 && ordered.entries[0].ssid[0]=='S' && ordered.entries[1].ssid[0]=='W');
+    Ath10k::recordWMIBSS(ordered,weak.data(),weak.size(),1,60,0);
+    assert(ordered.entries[0].ssid[0]=='W' && ordered.entries[1].ssid[0]=='S' && ordered.entries[0].seen==2);
+    // A full cache replaces the weakest entry with a stronger newcomer.
+    Ath10k::WMIBSSCache evict;
+    for(unsigned i=1;i<=64;++i){auto f=beacon({'E'},static_cast<UInt8>(i));Ath10k::recordWMIBSS(evict,f.data(),f.size(),1,10+i,0);}
+    assert(evict.count==64);
+    auto newcomer=beacon({'N'},99);
+    Ath10k::recordWMIBSS(evict,newcomer.data(),newcomer.size(),1,100,0);
+    assert(evict.count==64 && evict.overflow==1 && evict.entries[0].ssid[0]=='N');
+    auto tooWeak=beacon({'Q'},98);
+    Ath10k::recordWMIBSS(evict,tooWeak.data(),tooWeak.size(),1,1,0);
+    assert(evict.count==64 && evict.overflow==2);
     // A malformed RF frame still returns valid transport credits, but no network.
     Ath10k::HTCCreditState credits;credits.initialize(2,1792,2);credits.reserve(184);
     Ath10k::WMIInitState events;Ath10k::WMIScanState scan;scan.submitted=true;

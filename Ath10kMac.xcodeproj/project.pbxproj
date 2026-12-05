@@ -8,7 +8,7 @@
 /* Begin PBXFileReference section */
 		A100001 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		A100002 /* Makefile */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.make; path = Makefile; sourceTree = "<group>"; };
-		A100003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Ath10kMac.kext/Contents/Info.plist; sourceTree = "<group>"; };
+		A100003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = templates/Ath10kMac.kext/Contents/Info.plist; sourceTree = "<group>"; };
 		A100004 /* Ath10kPCIDevice.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = src/kext/Ath10kPCIDevice.cpp; sourceTree = "<group>"; };
 		A100005 /* Ath10kPCIDevice.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = src/kext/Ath10kPCIDevice.hpp; sourceTree = "<group>"; };
 		A100006 /* kmod_info.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = src/kext/kmod_info.c; sourceTree = "<group>"; };
@@ -54,8 +54,8 @@
 /* Begin XCBuildConfiguration section */
 		A400001 = {isa = XCBuildConfiguration; buildSettings = {MACOSX_DEPLOYMENT_TARGET = 11.0; SDKROOT = macosx;}; name = Debug; };
 		A400002 = {isa = XCBuildConfiguration; buildSettings = {MACOSX_DEPLOYMENT_TARGET = 11.0; SDKROOT = macosx;}; name = Release; };
-		A400011 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; INFOPLIST_FILE = Ath10kMac.kext/Contents/Info.plist; MACOSX_DEPLOYMENT_TARGET = 11.0; PRODUCT_BUNDLE_IDENTIFIER = br.com.jonasw8.driver.ath10kmac; PRODUCT_NAME = Ath10kMac; SKIP_INSTALL = YES;}; name = Debug; };
-		A400012 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; INFOPLIST_FILE = Ath10kMac.kext/Contents/Info.plist; MACOSX_DEPLOYMENT_TARGET = 11.0; PRODUCT_BUNDLE_IDENTIFIER = br.com.jonasw8.driver.ath10kmac; PRODUCT_NAME = Ath10kMac; SKIP_INSTALL = YES;}; name = Release; };
+		A400011 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; INFOPLIST_FILE = templates/Ath10kMac.kext/Contents/Info.plist; MACOSX_DEPLOYMENT_TARGET = 11.0; PRODUCT_BUNDLE_IDENTIFIER = br.com.jonasw8.driver.ath10kmac; PRODUCT_NAME = Ath10kMac; SKIP_INSTALL = YES;}; name = Debug; };
+		A400012 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; INFOPLIST_FILE = templates/Ath10kMac.kext/Contents/Info.plist; MACOSX_DEPLOYMENT_TARGET = 11.0; PRODUCT_BUNDLE_IDENTIFIER = br.com.jonasw8.driver.ath10kmac; PRODUCT_NAME = Ath10kMac; SKIP_INSTALL = YES;}; name = Release; };
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */

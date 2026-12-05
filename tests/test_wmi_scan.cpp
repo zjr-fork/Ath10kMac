@@ -218,6 +218,19 @@ int main() {
     assert(Ath10k::buildWMIScan(frame,292,2) && frame[292]==0xaa);
     assert(!Ath10k::buildWMIScan(frame,291,2));assert(!Ath10k::buildWMIScan(frame,292,0));
     assert(!Ath10k::buildWMIScan(frame,292,255));assert(!Ath10k::buildWMIScan(nullptr,292,2));
+    // Connected quick scan: current band only, non-DFS fast channel plan.
+    assert(Ath10k::buildWMIScan(frame,sizeof(frame),2,Ath10k::kWMIScanId,true,nullptr,true,2));
+    assert(Ath10k::wmiReadLE32(frame+80)==13);
+    assert(Ath10k::buildWMIScan(frame,sizeof(frame),2,Ath10k::kWMIScanId,true,nullptr,true,5));
+    assert(Ath10k::wmiReadLE32(frame+80)==9);
+    for(UInt32 i=0;i<9;++i)assert(Ath10k::wmiReadLE32(frame+120+4*i)>=5180);
+    assert(Ath10k::buildWMIScan(frame,sizeof(frame),2,Ath10k::kWMIScanId,false,nullptr,true) && Ath10k::wmiReadLE32(frame+80)==22);
+    // Connected quick scan is active and non-DFS; DFS/full scans remain passive.
+    assert(Ath10k::buildWMIScan(frame,sizeof(frame),2,Ath10k::kWMIScanId,true,nullptr,true,0,true));
+    assert(Ath10k::wmiReadLE32(frame+80)==22);
+    assert(Ath10k::wmiReadLE32(frame+16+4*6)==50);   // active dwell
+    assert(Ath10k::wmiReadLE32(frame+16+4*14)==0x30); // no PASSIVE flag
+    assert(Ath10k::wmiReadLE32(frame+96)==3);         // probe count
 }
 
 #endif

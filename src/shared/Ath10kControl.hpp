@@ -3,7 +3,7 @@
 // Fixed-width, pointer-free ABI; all callers are x86_64, version checked per call.
 namespace AthControl {
 constexpr uint32_t version=1, clientType=0xa7100057;
-enum Operation:uint32_t { Status, BSS, Connect, ReceiveEAPOL, SendEAPOL, InstallKeys, Authorize, Abort, Disconnect, Scan, Cancel, RekeyGroup, RekeyPair, Info, Restart, SecurityHold, RadioOptions };
+enum Operation:uint32_t { Status, BSS, Connect, ReceiveEAPOL, SendEAPOL, InstallKeys, Authorize, Abort, Disconnect, Scan, Cancel, RekeyGroup, RekeyPair, Info, Restart, SecurityHold, RadioOptions, WiFiEnabled };
 struct Request {
  uint32_t version=AthControl::version,operation=0,index=0,length=0;
  uint8_t data[512]{};
@@ -17,7 +17,10 @@ struct Response {
 // Connect: data[0]=SSID length, [1]=WPA2(1)/open(0), [2..7]=BSSID, [8..]=SSID.
 // BSS: same prefix, [40]=channel, [41]=supported WPA2, [42..43]=RSN length, [44..]=RSN.
 // Extensions keep ABI 1 and structure sizes; Status flag 512 advertises them.
-// Scan: index 0 starts a fresh passive scan, index 1 cancels the active scan.
+// Scan: index 0 starts a full passive scan, index 1 cancels the active scan,
+// index 2 starts a connected both-band quick scan (2.4 + 5 GHz, non-DFS).
+// Optional data[0..1] carries the uppercase system country code (for example
+// "CN"); length=2 enables country-specific scan filtering.
 // RekeyGroup/RekeyPair: same 56-byte layout as InstallKeys. Same keys are rejected.
 // Info data: [0] capabilities u32, [4] scan generation u32, [8] last channel u32,
 // [12] RSSI signed u32 (INT32_MIN unavailable), [16] width u32, [20] NSS u32,

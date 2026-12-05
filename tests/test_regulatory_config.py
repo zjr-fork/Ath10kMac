@@ -14,7 +14,7 @@ class RegulatoryConfigTests(unittest.TestCase):
     def test_both_boards_and_atomic_invalid_input(self):
         with tempfile.TemporaryDirectory() as temp:
             p = Path(temp) / 'Info.plist'
-            p.write_bytes((root / 'Ath10kMac.kext/Contents/Info.plist').read_bytes())
+            p.write_bytes((root / 'templates/Ath10kMac.kext/Contents/Info.plist').read_bytes())
             config.configure(p, 'BR', True, 7)
             obj = plistlib.loads(p.read_bytes())
             for name in ('QCA6174', 'QCA9377'):

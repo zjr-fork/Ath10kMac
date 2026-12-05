@@ -12,6 +12,11 @@ log show --last "${ATH10K_LOG_WINDOW:-1d}" --style compact --info --debug \
   --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"' || true
 
 echo
+echo "== kernel message buffer =="
+date
+dmesg 2>/dev/null | grep -i 'Ath10kMac' | tail -200 || true
+
+echo
 echo "== IORegistry =="
 date
 ioreg -r -c Ath10kPCIDevice -l -w 0 || true

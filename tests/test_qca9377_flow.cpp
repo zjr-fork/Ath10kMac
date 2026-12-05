@@ -5,13 +5,19 @@ int main(){
     assert(p.available && p.targetVersion==0x05020001 && p.kBoardSize==8124);
     assert(!strcmp(p.kBoardSelection,"board-api2-exact"));
     assert(strcmp(p.kFirmwareVersion,Ath10kPayload::kFirmwareVersion));
-    assert(memcmp(p.kBoard,Ath10kPayload::kBoard,8124));
+    const auto &qca6174=Ath10kPayload::selectProfile(0x168c,0x003e,0x1028,0x0310,10);
+    assert(qca6174.available);
+    assert(memcmp(p.kBoard,qca6174.kBoard,8124));
     assert(p.matchesTarget(0x05020001,8,12));
     for(auto version:{0x05030000u,0x05020000u,0u})assert(!p.matchesTarget(version,8,12));
     assert(!p.matchesTarget(0x05020001,7,12) && !p.matchesTarget(0x05020001,8,8));
     assert(!Ath10kPayload::selectProfile(0x168c,0x0042,0x1028,0x1811,1).available);
     assert(!Ath10kPayload::selectProfile(0x168c,0x0042,0x1028,0x1810,0).available);
     assert(!Ath10kPayload::selectProfile(0x1234,0x0042,0x1028,0x1810,1).available);
+    const auto &extra=Ath10kPayload::selectProfile(0x168c,0x0042,0x144d,0x412b,1);
+    assert(extra.available && extra.kBoardSize==8124);
+    assert(!strcmp(extra.kBoardKey,
+        "bus=pci,vendor=168c,device=0042,subsystem-vendor=144d,subsystem-device=412b"));
     const auto &samsung=Ath10kPayload::selectProfile(0x168c,0x0042,0x144d,0x4133,1);
     assert(samsung.available && samsung.targetVersion==0x05020001 && samsung.kBoardSize==8124);
     assert(!strcmp(samsung.kBoardSelection,"board-api2-exact"));

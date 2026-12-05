@@ -1,4 +1,5 @@
 #pragma once
+#include "Ath10kDebug.hpp"
 #include "Ath10kScanPlan.hpp"
 #include "Ath10kInPlace.hpp"
 #include "../shared/Ath10kSecurity.hpp"
@@ -58,22 +59,48 @@ inline const char *bssRejectName(UInt32 reason){
 struct WMIBSSCache {
     UInt32 rejects[BSSRejectCount]{},lastReject=BSSRejectCount;
     WMIBSS entries[kWMIBSSMax]{};
-    UInt32 count=0, accepted=0, malformed=0, rxErrors=0, ignored=0, overflow=0;
+    UInt32 count=0, accepted=0, malformed=0, rxErrors=0, ignored=0, overflow=0, hiddenDropped=0;
     UInt32 beacons=0, probeResponses=0, lastStatus=0, lastChannel=0, lastBytes=0;
 };
-inline void rejectBSS(WMIBSSCache &c,BSSReject reason){++c.malformed;++c.rejects[reason];c.lastReject=reason;}
+inline void rejectBSS(WMIBSSCache &c,BSSReject reason){
+    ++c.malformed;++c.rejects[reason];c.lastReject=reason;
+    ATH10K_LOG_WARN_RL("bss",64,"reject reason=%s status=0x%x raw-channel=%u bytes=%u malformed=%u",
+        bssRejectName(static_cast<UInt32>(reason)),c.lastStatus,c.lastChannel,c.lastBytes,c.malformed);
+}
+// Keep the user-facing list ordered by signal strength, strongest first.
+// Insertion sort is stable for equal SNR values and bounds work to 64 entries.
+inline void sortBSSBySignal(WMIBSSCache &cache){
+    for(UInt32 i=1;i<cache.count;++i){
+        WMIBSS item=cache.entries[i];
+        UInt32 j=i;
+        while(j>0 && cache.entries[j-1].snr<item.snr){
+            cache.entries[j]=cache.entries[j-1];--j;
+        }
+        cache.entries[j]=item;
+    }
+}
 // Pure bounded 802.11 management decoder. RF input errors are counted and dropped;
 // they do not invalidate an otherwise well-formed WMI/HTC credit transaction.
 inline void recordWMIBSS(WMIBSSCache &cache, const UInt8 *f, UInt32 bytes,
                          UInt32 channel, UInt32 snr, UInt32 status) {
     cache.lastStatus=status;cache.lastChannel=channel;cache.lastBytes=bytes;
-    if(status&0x39u){++cache.rxErrors;return;} // CRC/decrypt/MIC/key-cache errors
+    if(status&0x39u){
+        ++cache.rxErrors; // CRC/decrypt/MIC/key-cache errors
+        ATH10K_LOG_WARN_RL("bss",256,"rx-error status=0x%x raw-channel=%u bytes=%u errors=%u",
+            status,cache.lastChannel,cache.lastBytes,cache.rxErrors);
+        return;
+    }
     if(!f || bytes<24){rejectBSS(cache,BSSShort);return;}
     const UInt16 fc=htcReadLE16(f);
     if((fc&0x00fcu)!=0x0080u && (fc&0x00fcu)!=0x0050u){++cache.ignored;return;}
     if((fc&0x4303u) || (fc&0x0400u) || (htcReadLE16(f+22)&15u) || bytes<36){rejectBSS(cache,BSSHeader);return;}
     if((fc&0xf0u)==0x80u)++cache.beacons;else ++cache.probeResponses;
-    if(!wmiScanChannelAllowed(channel)){++cache.ignored;return;} // Accept only channels in this diagnostic plan.
+    if(!wmiScanChannelAllowed(channel)){
+        ++cache.ignored; // Accept only channels in this diagnostic plan.
+        ATH10K_LOG_WARN_RL("bss",256,"ignored raw-channel=%u bytes=%u ignored=%u",
+            channel,cache.lastBytes,cache.ignored);
+        return;
+    }
     WMIBSS candidate{};candidate.rxChannel=channel;candidate.snr=snr;
     UInt8 nonzero=0;
     for(UInt32 i=0;i<6;++i){candidate.bssid[i]=f[16+i];nonzero|=f[16+i];}
@@ -143,20 +170,39 @@ inline void recordWMIBSS(WMIBSSCache &cache, const UInt8 *f, UInt32 bytes,
     if(haveDS && haveHT && dsChannel!=htChannel){rejectBSS(cache,BSSChannelConflict);return;}
     candidate.advertisedChannel=haveHT?htChannel:(haveDS?dsChannel:static_cast<UInt8>(channel));
     if(!haveSSID){rejectBSS(cache,BSSSSID);return;}
-    UInt32 slot=cache.count;
+    // Hidden SSIDs are not shown or selectable in this UI.
+    if(candidate.hidden){
+        ++cache.hiddenDropped;
+        ATH10K_LOG_INFO_RL("bss",64,"hidden-dropped channel=%u snr=%u total=%u",
+            candidate.rxChannel,candidate.snr,cache.hiddenDropped);
+        return;
+    }
+    UInt32 slot=cache.count;bool existing=false;
     for(UInt32 n=0;n<cache.count;++n){
         bool same=true;for(UInt32 i=0;i<6;++i)if(cache.entries[n].bssid[i]!=candidate.bssid[i])same=false;
-        if(same){slot=n;break;}
+        if(same){slot=n;existing=true;break;}
     }
-    if(slot==cache.count){
-        if(cache.count==kWMIBSSMax){++cache.overflow;return;}
-        ++cache.count;
-    } else if(candidate.hidden && !cache.entries[slot].hidden){
-        candidate.hidden=false;candidate.ssidLength=cache.entries[slot].ssidLength;
-        for(UInt32 i=0;i<32;++i)candidate.ssid[i]=cache.entries[slot].ssid[i];
+    if(!existing){
+        if(cache.count==kWMIBSSMax){
+            UInt32 weakest=0;
+            for(UInt32 n=1;n<cache.count;++n)
+                if(cache.entries[n].snr<cache.entries[weakest].snr)weakest=n;
+            if(candidate.snr<=cache.entries[weakest].snr){
+                ++cache.overflow;
+                ATH10K_LOG_WARN_RL("bss",16,"cache-full count=%u overflow=%u candidate-snr=%u weakest-snr=%u",
+                    cache.count,cache.overflow,candidate.snr,cache.entries[weakest].snr);
+                return;
+            }
+            slot=weakest;++cache.overflow;
+            ATH10K_LOG_WARN_RL("bss",16,"cache-evict count=%u overflow=%u weakest-snr=%u candidate-snr=%u",
+                cache.count,cache.overflow,cache.entries[weakest].snr,candidate.snr);
+        }else{
+            slot=cache.count++;
+        }
     }
-    candidate.seen=cache.entries[slot].seen+1;
+    candidate.seen=existing?cache.entries[slot].seen+1:1;
     cache.entries[slot]=candidate;++cache.accepted;
+    sortBSSBySignal(cache);
 }
 // SSIDs are arbitrary bytes, not assumed UTF-8 or NUL-terminated. Escape them
 // for IORegistry/log display without truncating embedded NUL/control bytes.

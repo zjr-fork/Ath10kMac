@@ -1,5 +1,6 @@
 #pragma once
 #include <IOKit/IOTypes.h>
+#include "Ath10kDebug.hpp"
 namespace Ath10k {
 enum class PowerEvent : UInt32 { DeviceOff, DeviceOn, SystemSleep, SystemWake, SleepCancelled };
 // Changed only under the shared hardware gate. The atomic I/O block is separate.

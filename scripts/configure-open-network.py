@@ -54,7 +54,7 @@ def main():
     parser.add_argument('--bssid')
     parser.add_argument('--power-dbm', type=int, default=10)
     parser.add_argument('--disable', action='store_true')
-    parser.add_argument('--plist', type=Path, default=Path(__file__).resolve().parents[1] / 'Ath10kMac.kext/Contents/Info.plist')
+    parser.add_argument('--plist', type=Path, default=Path(__file__).resolve().parents[1] / 'templates/Ath10kMac.kext/Contents/Info.plist')
     args = parser.parse_args()
     if args.disable and (args.ssid is not None or args.bssid is not None):
         parser.error('--disable não aceita SSID/BSSID')

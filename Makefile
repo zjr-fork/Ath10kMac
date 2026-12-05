@@ -3,6 +3,7 @@ BUILD_DIR := $(PROJ_ROOT)/build
 OUT_DIR   := $(BUILD_DIR)/out
 OUT_KEXT  := $(OUT_DIR)/Ath10kMac.kext
 OUT_BIN   := $(OUT_KEXT)/Contents/MacOS/Ath10kMac
+KEXT_TEMPLATE := $(PROJ_ROOT)/templates/Ath10kMac.kext
 
 SDK   = $(shell xcrun --show-sdk-path)
 PYTHON ?= python3
@@ -20,11 +21,13 @@ TX_SLOTS ?= 64
 AMPDU_LIMIT ?= 64
 AMSDU_LIMIT ?= 3
 OPT ?= -O2
+DEBUG_LOG ?= 0
+DEBUG_LEVEL ?= 2
 PAYLOAD_CACHE ?= 1
 RUNTIME_IRQ ?= 1
 RX_BATCH ?= 1
 RX_RESERVE ?= 1
-KFLAGS = -fstack-usage -Wframe-larger-than=4096 -Werror=frame-larger-than $(OPT) -DATH10K_PAYLOAD_CACHE=$(PAYLOAD_CACHE) -DATH10K_RUNTIME_IRQ=$(RUNTIME_IRQ) -DATH10K_RX_BATCH=$(RX_BATCH) -DATH10K_RX_RESERVE=$(RX_RESERVE) -DATH10K_MAX_WIDTH=$(MAX_WIDTH) -DATH10K_MAX_NSS=$(MAX_NSS) -DATH10K_AMPDU_LIMIT=$(AMPDU_LIMIT) -DATH10K_AMSDU_LIMIT=$(AMSDU_LIMIT) -DATH10K_HT_VHT=$(HT_VHT) -DATH10K_DATA_TX_SLOTS=$(TX_SLOTS) -fno-stack-check -fno-stack-protector -mkernel $(ARCH) $(MINOS) \
+KFLAGS = -fstack-usage -Wframe-larger-than=4096 -Werror=frame-larger-than $(OPT) -DATH10K_PAYLOAD_CACHE=$(PAYLOAD_CACHE) -DATH10K_RUNTIME_IRQ=$(RUNTIME_IRQ) -DATH10K_RX_BATCH=$(RX_BATCH) -DATH10K_RX_RESERVE=$(RX_RESERVE) -DATH10K_MAX_WIDTH=$(MAX_WIDTH) -DATH10K_MAX_NSS=$(MAX_NSS) -DATH10K_AMPDU_LIMIT=$(AMPDU_LIMIT) -DATH10K_AMSDU_LIMIT=$(AMSDU_LIMIT) -DATH10K_HT_VHT=$(HT_VHT) -DATH10K_DATA_TX_SLOTS=$(TX_SLOTS) -DATH10K_DEBUG_LOG=$(DEBUG_LOG) -DATH10K_DEBUG_LEVEL=$(DEBUG_LEVEL) -fno-stack-check -fno-stack-protector -mkernel $(ARCH) $(MINOS) \
           -isysroot $(SDK) \
           -I$(MKSDK)/Headers \
           -I$(SDK)/System/Library/Frameworks/Kernel.framework/Headers
@@ -82,7 +85,7 @@ $(BUILD_DIR)/kmod_info.o: src/kext/kmod_info.c | $(BUILD_DIR)
 .PHONY: FORCE
 FORCE:
 $(BUILD_DIR)/experiment-config: FORCE | $(BUILD_DIR)
-	@printf '%s\n' 'OPT=$(OPT) PAYLOAD_CACHE=$(PAYLOAD_CACHE) RUNTIME_IRQ=$(RUNTIME_IRQ) RX_BATCH=$(RX_BATCH) RX_RESERVE=$(RX_RESERVE) HT_VHT=$(HT_VHT) MAX_WIDTH=$(MAX_WIDTH) MAX_NSS=$(MAX_NSS) TX_SLOTS=$(TX_SLOTS) AMPDU_LIMIT=$(AMPDU_LIMIT) AMSDU_LIMIT=$(AMSDU_LIMIT)' > "$@.tmp"
+	@printf '%s\n' 'OPT=$(OPT) DEBUG_LOG=$(DEBUG_LOG) DEBUG_LEVEL=$(DEBUG_LEVEL) PAYLOAD_CACHE=$(PAYLOAD_CACHE) RUNTIME_IRQ=$(RUNTIME_IRQ) RX_BATCH=$(RX_BATCH) RX_RESERVE=$(RX_RESERVE) HT_VHT=$(HT_VHT) MAX_WIDTH=$(MAX_WIDTH) MAX_NSS=$(MAX_NSS) TX_SLOTS=$(TX_SLOTS) AMPDU_LIMIT=$(AMPDU_LIMIT) AMSDU_LIMIT=$(AMSDU_LIMIT)' > "$@.tmp"
 	@cmp -s "$@.tmp" "$@" || cp "$@.tmp" "$@"
 	@rm -f "$@.tmp"
 
@@ -90,9 +93,9 @@ $(OBJS): Makefile $(BUILD_DIR)/experiment-config
 $(OBJS): src/kext/Ath10kMulticast.hpp src/kext/Ath10kConnection.hpp src/shared/Ath10kControl.hpp
 $(OBJS): src/kext/Ath10kRuntimePower.hpp src/kext/Ath10kFirmwareStats.hpp
 
-$(OUT_BIN): Makefile $(OBJS) Ath10kMac.kext/Contents/Info.plist
+$(OUT_BIN): Makefile $(OBJS) $(KEXT_TEMPLATE)/Contents/Info.plist
 	@mkdir -p "$(OUT_KEXT)/Contents/MacOS"
-	@cp Ath10kMac.kext/Contents/Info.plist "$(OUT_KEXT)/Contents/Info.plist"
+	@cp "$(KEXT_TEMPLATE)/Contents/Info.plist" "$(OUT_KEXT)/Contents/Info.plist"
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
 
 clean:

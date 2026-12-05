@@ -47,7 +47,7 @@ def main():
     parser.add_argument('--power-dbm', type=int, default=10)
     parser.add_argument('--no-station-dfs', action='store_true')
     parser.add_argument('--beacon-timeout-ms', type=int, default=30000)
-    parser.add_argument('--plist', type=Path, default=Path(__file__).resolve().parents[1] / 'Ath10kMac.kext/Contents/Info.plist')
+    parser.add_argument('--plist', type=Path, default=Path(__file__).resolve().parents[1] / 'templates/Ath10kMac.kext/Contents/Info.plist')
     args = parser.parse_args()
     try:
         configure(args.plist, args.country, args.indoor, args.power_dbm, not args.no_station_dfs, args.beacon_timeout_ms)
