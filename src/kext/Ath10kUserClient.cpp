@@ -77,10 +77,17 @@ void Ath10kPCIDevice::fillControlInfo(AthControl::Response &o){
  Ath10k::htcWriteLE32(o.data+108,(_wmiScan.completed?1u:0u)|(_wmiScan.failed?2u:0u)|(_wmiScan.cancelRequested?4u:0u)|(_wmiScan.started?8u:0u));
 }
 IOReturn Ath10kPCIDevice::controlRequest(IOUserClient *client,const AthControl::Request *r,AthControl::Response *o){
- if(!_wmiWorkLoop || isInactive())return kIOReturnNotReady;
+ if(!_wmiWorkLoop || isInactive()){
+   ATH10K_LOG_WARN("app","request-not-ready operation=%u workloop=%u inactive=%u",
+       r->operation,_wmiWorkLoop!=nullptr,isInactive());
+   return kIOReturnNotReady;
+ }
  // Keep this object alive if termination detaches its clients immediately.
  retain();
  IOReturn result=_wmiWorkLoop->runAction(controlAction,this,client,const_cast<AthControl::Request *>(r),o);
+ if(result!=kIOReturnSuccess)
+   ATH10K_LOG_WARN("app","request-action-failed operation=%u result=0x%x",
+       r->operation,static_cast<unsigned>(result));
  if(result==kIOReturnSuccess && r->operation==AthControl::Restart){
   if(!terminate(kIOServiceRequired)){_reprobeRequested=false;result=kIOReturnNotReady;}
  }
@@ -97,8 +104,15 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
    uint64_t t=0,n=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&n);
    if(Ath10k::requestDisconnect(s,n/1000000u)){s.diagnostics.cancelOrigin=s.diagnostics.lastCancelOrigin="client-close";self->networkLink(false);self->publishConnection();}
    else if(self->_wmiLive.active && s.stage!=Ath10k::LinkStage::Disabled){s.diagnostics.cancelOrigin="client-close";s.cancelRequested=true;s.portAuthorized=false;self->networkLink(false);self->publishConnection();}}return kIOReturnSuccess;}
- const auto &r=*static_cast<const Request *>(input);auto &o=*static_cast<Response *>(output);
- if(r.version!=version || r.length>512 || r.operation>RadioOptions)return kIOReturnBadArgument;
+  const auto &r=*static_cast<const Request *>(input);auto &o=*static_cast<Response *>(output);
+  auto reject=[&](IOReturn code,const char *reason)->IOReturn{
+    (void)reason;
+    ATH10K_LOG_WARN_RL("app",16,"reject op=%u code=0x%x reason=%s stage=%u phase=%u",
+        r.operation,static_cast<unsigned>(code),reason,static_cast<UInt32>(s.stage),s.securityPhase);
+    return code;
+  };
+  if(r.version!=version || r.length>512 || r.operation>RadioOptions)
+    return reject(kIOReturnBadArgument,"request-invalid");
  bzero(&o,sizeof(o));o.version=version;o.stage=static_cast<UInt32>(s.stage);o.phase=s.securityPhase;
  o.flags=128|512|((self->_wmiScan.attempted && !self->_wmiScan.completed)?256:0)|(s.disconnect!=Ath10k::DisconnectStage::None?64:0)|(self->_wmiLive.active?1:0)|(self->_wmiScan.completed?2:0)|(self->_networkLinkUp?4:0)|(s.txOwned?8:0)|(s.secure?16:0)|(s.eapolTxFailed?32:0);
  o.count=self->_wmiBSS.count;bcopy(s.local,o.local,6);bcopy(s.bssid,o.bssid,6);
@@ -106,7 +120,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
  strlcpy(o.error,s.error,sizeof(o.error));
  if(r.operation==Status)return kIOReturnSuccess;
  if(r.operation==BSS){
-  if(r.index>=self->_wmiBSS.count)return kIOReturnNotFound;
+   if(r.index>=self->_wmiBSS.count)return reject(kIOReturnNotFound,"bss-index");
   const auto &b=self->_wmiBSS.entries[r.index];o.data[0]=b.ssidLength;o.data[1]=b.privacy;
   bcopy(b.bssid,o.data+2,6);bcopy(b.ssid,o.data+8,b.ssidLength);
   o.data[40]=b.advertisedChannel?b.advertisedChannel:static_cast<UInt8>(b.rxChannel);
@@ -116,23 +130,24 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
  }
  if(r.operation==Info){self->fillControlInfo(o);return kIOReturnSuccess;}
  if(r.operation==Restart){
-  if(self->_controlOwner && self->_controlOwner!=who)return kIOReturnNotPermitted;
+   if(self->_controlOwner && self->_controlOwner!=who)return reject(kIOReturnNotPermitted,"restart-owner");
   return self->requestDeviceRestart()?kIOReturnSuccess:kIOReturnNotReady;
  }
- if(!self->_wmiLive.active)return kIOReturnNotReady;
- if(s.disconnect!=Ath10k::DisconnectStage::None)return kIOReturnBusy;
+  if(!self->_wmiLive.active)return reject(kIOReturnNotReady,"runtime-inactive");
+  if(s.disconnect!=Ath10k::DisconnectStage::None)return reject(kIOReturnBusy,"disconnect-active");
  if(r.operation==RadioOptions){
-  if(self->_controlOwner && self->_controlOwner!=who)return kIOReturnNotPermitted;
-  if(r.index>1 || r.length)return kIOReturnBadArgument;
+   if(self->_controlOwner && self->_controlOwner!=who)return reject(kIOReturnNotPermitted,"radio-owner");
+   if(r.index>1 || r.length)return reject(kIOReturnBadArgument,"radio-argument");
   s.radio.requestedPS=r.index!=0;return kIOReturnSuccess;
  }
  if(r.operation==Scan){
-  if(self->_controlOwner && self->_controlOwner!=who)return kIOReturnNotPermitted;
-  if(r.index>1)return kIOReturnBadArgument;
+   if(self->_controlOwner && self->_controlOwner!=who)return reject(kIOReturnNotPermitted,"scan-owner");
+   if(r.index>1)return reject(kIOReturnBadArgument,"scan-argument");
   if(r.index==1){if(!self->_wmiScan.completed)self->_wmiScan.cancelRequested=true;return kIOReturnSuccess;}
-  if(self->_wmiEvents.rfKill)return kIOReturnNotReady;
+   if(self->_wmiEvents.rfKill)return reject(kIOReturnNotReady,"rfkill");
   if(s.stats.step || s.maintenance.step || s.radio.step || s.csa.phase!=Ath10k::ChannelSwitchPhase::Idle || !self->_wmiScan.completed || s.wmiOwned || s.txOwned || self->_wmi.credits.outstanding ||
-     (s.stage!=Ath10k::LinkStage::Disabled && (s.stage!=Ath10k::LinkStage::Connected || !s.portAuthorized)))return kIOReturnBusy;
+     (s.stage!=Ath10k::LinkStage::Disabled && (s.stage!=Ath10k::LinkStage::Connected || !s.portAuthorized)))
+    return reject(kIOReturnBusy,"scan-busy");
   // Do not build default cache/state temporaries on the kernel stack.
   // The reported double-fault frame matches the 28496-byte cache plus
   // call overhead. A shared prologue can reserve that temporary even for
@@ -143,22 +158,26 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
   return kIOReturnSuccess;
  }
  if(r.operation==Connect){
-  if(self->_wmiEvents.rfKill)return kIOReturnNotReady;
-  if(self->_controlOwner || s.stage!=Ath10k::LinkStage::Disabled)return kIOReturnExclusiveAccess;
-  if(!self->_wmiScan.completed || self->_wmiScan.failed || self->_wmiScan.cancelRequested || !self->_networkEnabled)return kIOReturnNotReady;
-  if(r.index>1 || r.length<9 || !r.data[0] || r.data[0]>32 || r.length!=8u+r.data[0] || r.data[1]>1 || (r.data[2]&1))return kIOReturnBadArgument;
+   if(self->_wmiEvents.rfKill)return reject(kIOReturnNotReady,"connect-rfkill");
+   if(self->_controlOwner || s.stage!=Ath10k::LinkStage::Disabled)return reject(kIOReturnExclusiveAccess,"connect-exclusive");
+   if(!self->_wmiScan.completed || self->_wmiScan.failed || self->_wmiScan.cancelRequested || !self->_networkEnabled)return reject(kIOReturnNotReady,"connect-scan-not-ready");
+   if(r.index>1 || r.length<9 || !r.data[0] || r.data[0]>32 || r.length!=8u+r.data[0] || r.data[1]>1 || (r.data[2]&1))return reject(kIOReturnBadArgument,"connect-argument");
   s.regulatory=self->_regulatory;s.hiddenSSID=r.index==1;
   s.secure=r.data[1];s.ssidLength=r.data[0];bcopy(r.data+2,s.bssid,6);bcopy(r.data+8,s.ssid,s.ssidLength);bcopy(self->_wmiInit.mac,s.local,6);
   s.firmwareHT=self->_wmi.htCapability;s.firmwareVHT=self->_wmi.vhtCapability;
   s.rfChains=static_cast<UInt8>(self->_wmiInit.requestedChainMask==1?1:2);
   const char *error=Ath10k::selectOpenBSS(s,self->_wmiBSS);
-  if(error){s.error=error;return kIOReturnUnsupported;}
+   if(error){
+     ATH10K_LOG_ERROR("app","connect-rejected reason=%s bss-count=%u security=%u channel=%u",
+         error,self->_wmiBSS.count,s.secure,s.operatingChannel);
+     s.error=error;return kIOReturnUnsupported;
+   }
   self->_controlOwner=static_cast<IOUserClient *>(who);s.error="none";s.stage=Ath10k::LinkStage::Scan;
   self->publishConnection();return kIOReturnSuccess;
  }
- if(self->_controlOwner!=who)return kIOReturnNotPermitted;
+  if(self->_controlOwner!=who)return reject(kIOReturnNotPermitted,"control-owner");
  if(r.operation==SecurityHold){
-  if(r.index>1)return kIOReturnBadArgument;
+   if(r.index>1)return reject(kIOReturnBadArgument,"security-hold-argument");
   s.eapolPause=r.index!=0;if(!s.eapolPause)s.txWakePending=true;return kIOReturnSuccess;
  }
  if(r.operation==Cancel){
@@ -169,24 +188,24 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
  }
  if(r.operation==Disconnect){
   uint64_t t=0,n=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&n);
-  if(!Ath10k::requestDisconnect(s,n/1000000u))return kIOReturnBusy;
+   if(!Ath10k::requestDisconnect(s,n/1000000u))return reject(kIOReturnBusy,"disconnect-not-ready");
   IOLog("Ath10kMac: APP DISCONNECT stage=%u security=%u peers=%u first-error=%s\n",static_cast<UInt32>(s.stage),s.securityPhase,s.peerCount,s.error);
   if(!self->_wmiScan.completed)self->_wmiScan.cancelRequested=true;
   self->networkLink(false);self->publishConnection();return kIOReturnSuccess;
  }
  if(r.operation==Abort){self->endWMIRuntime("app-disconnected-reload-required");return kIOReturnSuccess;}
- if(!s.secure || s.stage!=Ath10k::LinkStage::Connected)return kIOReturnNotReady;
+  if(!s.secure || s.stage!=Ath10k::LinkStage::Connected)return reject(kIOReturnNotReady,"secure-link-required");
  if(r.operation==ReceiveEAPOL){
-  if(!s.eapolCount)return kIOReturnNotReady;
+   if(!s.eapolCount)return reject(kIOReturnNotReady,"eapol-empty");
   o.length=s.eapolLength[s.eapolRead];bcopy(s.eapolFrames[s.eapolRead],o.data,o.length);
   AthSecurity::wipe(s.eapolFrames[s.eapolRead],512);s.eapolRead=(s.eapolRead+1)%4;--s.eapolCount;return kIOReturnSuccess;
  }
  if(r.operation==SendEAPOL){
   // Do not acknowledge the new key before its firmware ACK/ECHO barrier.
-  if(s.rekeyKind || (s.securityPhase && s.securityPhase!=3 && s.securityPhase!=5))return kIOReturnNotReady;
-  if(s.maintenance.step || s.radio.blocked || s.radio.powerBlocked || s.radio.appliedPS || s.csa.blocked || s.txOwned || s.dataPending || s.txPauseMask)return kIOReturnBusy;
+   if(s.rekeyKind || (s.securityPhase && s.securityPhase!=3 && s.securityPhase!=5))return reject(kIOReturnNotReady,"eapol-state");
+   if(s.maintenance.step || s.radio.blocked || s.radio.powerBlocked || s.radio.appliedPS || s.csa.blocked || s.txOwned || s.dataPending || s.txPauseMask)return reject(kIOReturnBusy,"eapol-busy");
   if(r.length<18 || r.data[12]!=0x88 || r.data[13]!=0x8e || !Ath10k::sameMAC(r.data,s.bssid) ||
-     !Ath10k::sameMAC(r.data+6,s.local) || AthSecurity::be16(r.data+16)!=r.length-18)return kIOReturnBadArgument;
+     !Ath10k::sameMAC(r.data+6,s.local) || AthSecurity::be16(r.data+16)!=r.length-18)return reject(kIOReturnBadArgument,"eapol-argument");
   uint64_t now=0,ns=0;clock_get_uptime(&now);absolutetime_to_nanoseconds(now,&ns);s.eapolTxFailed=false;
   const char *e=self->submitNetworkPacket(r.data,r.length,false,ns/1000000u);
   if(e){self->endWMIRuntime(e);return kIOReturnError;}
@@ -195,7 +214,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
   return kIOReturnSuccess;
  }
  if(r.operation==RekeyGroup || r.operation==RekeyPair){
-  if(s.stats.step || s.maintenance.step || s.radio.step || s.csa.phase!=Ath10k::ChannelSwitchPhase::Idle || r.length!=56 || r.data[48]!=s.groupCipher || r.data[49]>3 || !s.portAuthorized || s.securityPhase!=5 || s.wmiOwned || s.rekeyKind)return kIOReturnBusy;
+   if(s.stats.step || s.maintenance.step || s.radio.step || s.csa.phase!=Ath10k::ChannelSwitchPhase::Idle || r.length!=56 || r.data[48]!=s.groupCipher || r.data[49]>3 || !s.portAuthorized || s.securityPhase!=5 || s.wmiOwned || s.rekeyKind)return reject(kIOReturnBusy,"rekey-busy");
   const UInt32 groupKeyLength=s.groupCipher==AthSecurity::cipherTKIP?32:16;
   if(groupKeyLength==16)for(unsigned i=16;i<32;++i)if(r.data[16+i])return kIOReturnBadArgument;
   const bool pair=r.operation==RekeyPair;
@@ -211,16 +230,16 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
   return kIOReturnSuccess;
  }
  if(r.operation==InstallKeys){
-  if(r.length!=56 || r.data[48]!=s.groupCipher || r.data[49]>3 || s.securityPhase || s.portAuthorized)return kIOReturnBadArgument;
-  if(s.groupCipher==AthSecurity::cipherCCMP)for(unsigned i=16;i<32;++i)if(r.data[16+i])return kIOReturnBadArgument;
+   if(r.length!=56 || r.data[48]!=s.groupCipher || r.data[49]>3 || s.securityPhase || s.portAuthorized)return reject(kIOReturnBadArgument,"install-argument");
+   if(s.groupCipher==AthSecurity::cipherCCMP)for(unsigned i=16;i<32;++i)if(r.data[16+i])return reject(kIOReturnBadArgument,"install-ccmp-tail");
   bcopy(r.data,s.temporalKey,16);bcopy(r.data+16,s.groupKey,32);s.groupIndex=r.data[49];bcopy(r.data+50,s.groupRSC,6);
   UInt64 pn=0;for(unsigned i=0;i<6;++i)pn|=UInt64(s.groupRSC[i])<<(8*i);
   for(auto &v:s.groupPN)v=pn;
   s.securityPhase=1;s.submitted=false;return kIOReturnSuccess;
  }
  if(r.operation==Authorize){
-  if(s.securityPhase!=3 || !s.lastTxEAPOL || s.txOwned || !s.txComplete || s.txStatus || s.eapolTxFailed)return kIOReturnNotReady;
+   if(s.securityPhase!=3 || !s.lastTxEAPOL || s.txOwned || !s.txComplete || s.txStatus || s.eapolTxFailed)return reject(kIOReturnNotReady,"authorize-precondition");
   s.authorizeRequested=true;return kIOReturnSuccess;
  }
- return kIOReturnUnsupported;
+  return reject(kIOReturnUnsupported,"operation-unsupported");
 }

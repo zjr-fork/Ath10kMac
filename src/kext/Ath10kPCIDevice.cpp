@@ -217,16 +217,24 @@ void Ath10kPCIDevice::runDeferredProbe()
             (hasRuntimeFailure ? _wmiLive.status : probeFailure);
         ath10kSetRecoveryStatus(_pci, "probe-failed", detail);
     }
-    IOLog("Ath10kMac: READY %s pci-rev=%02x BAR0=%p len=0x%llx\n",
-          chipName(), _revisionId, _bar0,
-          (unsigned long long)_bar0Map->getLength());
-    if (_selectedHw) {
-        IOLog("Ath10kMac: target profile=%s firmware=%s (post-reset chip-id)\n",
-              _selectedHw->targetRevision, _selectedHw->firmwareDirectory);
+    if (_wmiLive.active && !_dmaQuarantine) {
+        IOLog("Ath10kMac: READY %s pci-rev=%02x BAR0=%p len=0x%llx\n",
+              chipName(), _revisionId, _bar0,
+              (unsigned long long)_bar0Map->getLength());
+        if (_selectedHw) {
+            IOLog("Ath10kMac: target profile=%s firmware=%s (post-reset chip-id)\n",
+                  _selectedHw->targetRevision, _selectedHw->firmwareDirectory);
+        } else {
+            IOLog("Ath10kMac: target profile unresolved after cold-reset diagnostic\n");
+        }
+        IOLog("Ath10kMac: next=explicit open STA configuration; Ethernet stays down until association\n");
     } else {
-        IOLog("Ath10kMac: target profile unresolved after cold-reset diagnostic\n");
+        ATH10K_LOG_ERROR("boot","probe-failed probe=%s wmi=%s init=%s runtime=%s quarantine=%u target=%s",
+            probeFailure,_wmi.status,_wmiInit.status,_wmiLive.status,_dmaQuarantine,
+            _selectedHw?_selectedHw->targetRevision:"unresolved");
+        IOLog("Ath10kMac: NOT READY %s pci-rev=%02x probe=%s wmi=%s init=%s runtime=%s quarantine=%u\n",
+              chipName(),_revisionId,probeFailure,_wmi.status,_wmiInit.status,_wmiLive.status,_dmaQuarantine);
     }
-    IOLog("Ath10kMac: next=explicit open STA configuration; Ethernet stays down until association\n");
 }
 
 void Ath10kPCIDevice::cancelDeferredProbe()
@@ -441,11 +449,17 @@ bool Ath10kPCIDevice::identifyDevice()
 bool Ath10kPCIDevice::mapBAR0()
 {
     _bar0Map = _pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
-    if (!_bar0Map)
+    if (!_bar0Map) {
+        ATH10K_LOG_ERROR("pci","bar0-map-failed bar=%08x command=%04x",
+            _pci->configRead32(kIOPCIConfigBaseAddress0),_pci->configRead16(kIOPCIConfigCommand));
         return false;
+    }
 
     _bar0 = reinterpret_cast<volatile UInt8 *>(_bar0Map->getVirtualAddress());
     if (!_bar0) {
+        ATH10K_LOG_ERROR("pci","bar0-virtual-failed bar=%08x length=0x%llx",
+            _pci->configRead32(kIOPCIConfigBaseAddress0),
+            static_cast<unsigned long long>(_bar0Map->getLength()));
         _bar0Map->release();
         _bar0Map = nullptr;
         return false;
@@ -777,6 +791,7 @@ bool Ath10kPCIDevice::startRuntimeCEIRQ()
     auto *desc = &ring[slot];
     bzero(desc, sizeof(*desc));
     desc->address = static_cast<UInt32>(_htcReadyBuffer.dmaAddress());
+    _runtimeStatus = "runtime-rx-sync-failed";
     if (!_htcReadyBuffer.syncForDevice())
         return false;
     OSSynchronizeIO();
@@ -785,6 +800,7 @@ bool Ath10kPCIDevice::startRuntimeCEIRQ()
 
     const UInt32 ceBase = Ath10k::ceBaseAddress(ce);
     const UInt32 doorbell = ceBase + Ath10k::kCEDstWriteIndex;
+    _runtimeStatus = "runtime-rx-doorbell-failed";
     if (!_regs.write32(doorbell, next) ||
         !_regs.read32(doorbell, _runtimeLastCE1Write) ||
         _runtimeLastCE1Write != next)
@@ -800,6 +816,7 @@ bool Ath10kPCIDevice::startRuntimeCEIRQ()
     _runtimeStatus = "runtime-ce1-irq-enable-failed";
     UInt32 hostIE = 0xffffffffu;
     UInt32 miscIE = 0xffffffffu;
+    _runtimeStatus = "runtime-ce1-irq-register-read";
     if (!_regs.read32(ceBase + Ath10k::kCEHostIE, hostIE) ||
         !_regs.read32(ceBase + Ath10k::kCEMiscIE, miscIE))
         return false;
@@ -827,6 +844,7 @@ bool Ath10kPCIDevice::startRuntimeCEIRQ()
 
     // Clear stale causes before unmasking, then flush the posted writes with a
     // readback exactly like ath10k_pci_enable_intx_irq().
+    _runtimeStatus = "runtime-pcie-intr-enable-failed";
     if (!_regs.write32(intrEnable, 0) ||
         !_regs.write32(intrClear, intrMask) ||
         !_regs.write32(intrEnable, intrMask) ||
@@ -835,6 +853,7 @@ bool Ath10kPCIDevice::startRuntimeCEIRQ()
         return false;
 
     UInt32 coreBefore = 0xffffffffu;
+    _runtimeStatus = "runtime-core-ctrl-failed";
     if (!_regs.read32(coreCtrl, coreBefore) ||
         !_regs.write32(coreCtrl, coreBefore | Ath10k::kCoreCtrlPCIeReg31Mask) ||
         !_regs.read32(coreCtrl, _runtimeLastCoreCtrl) ||
@@ -1051,6 +1070,10 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
     IOLog("Ath10kMac: RUNTIME STOP context reason=%s stage=%u security=%u disconnect=%u peers=%u cmd=0x%x wmi-owned=%u credit-pending=%u tx-owned=%u first-error=%s\n",
         reason,static_cast<UInt32>(_connection.stage),_connection.securityPhase,static_cast<UInt32>(_connection.disconnect),
         _connection.peerCount,_connection.diagnostics.lastCommand,_connection.wmiOwned,_wmi.credits.outstanding,_connection.txOwned,_connection.error);
+    ATH10K_LOG_ERROR("runtime","stop reason=%s stage=%u error=%s wmi=%s init=%s rx-setup=%s scan=%s fw-crash=%u credits=%u rx=%u tx=%u rejected=%u quarantine=%u",
+        reason,static_cast<UInt32>(_connection.stage),_connection.error,_wmiLive.status,_wmiInit.status,
+        _rxSetup.status,_wmiScan.status,_boot.firmwareCrash,_wmi.credits.outstanding,
+        _connection.rxPackets,_connection.txPackets,_wmiLive.rejected,_dmaQuarantine);
     stopRuntimeWorkerIRQ();
     const bool wakeOK=finishRuntimePower();
     pauseRXReserve();
@@ -1323,22 +1346,32 @@ bool Ath10kPCIDevice::htcRepostRuntimeReceive()
     const UInt32 entries = Ath10k::kCEHostConfig[ce].dstEntries;
     if (!_runtimeActive || !_runtimeCE1Armed || !_htcReadyBuffer.allocated() ||
         !_ceDstRings[ce].allocated() || entries == 0 ||
-        _runtimeRxSlot >= entries || _runtimeRxNext >= entries)
+        _runtimeRxSlot >= entries || _runtimeRxNext >= entries){
+        ATH10K_LOG_ERROR_RL("wmi",64,"ce1-repost-prerequisite active=%u armed=%u slot=%u next=%u entries=%u",
+            _runtimeActive,_runtimeCE1Armed,_runtimeRxSlot,_runtimeRxNext,entries);
         return false;
+    }
 
     Ath10k::CESnapshot snapshot{};
     if (!Ath10k::readCESnapshot(_regs, ce, snapshot) ||
         !validateBMIPipeStructure(ce, snapshot) ||
         snapshot.dstWriteIndex >= entries || snapshot.currentDstRead >= entries ||
-        snapshot.dstWriteIndex != _runtimeRxNext)
+        snapshot.dstWriteIndex != _runtimeRxNext){
+        ATH10K_LOG_ERROR_RL("wmi",64,"ce1-repost-state ce=%u write=%u expected-next=%u read=%u entries=%u",
+            ce,snapshot.dstWriteIndex,_runtimeRxNext,snapshot.currentDstRead,entries);
         return false;
+    }
 
     auto *ring = reinterpret_cast<Ath10k::CEDescriptor32 *>(
         _ceDstRings[ce].virtualAddress());
     if (!_ceDstRings[ce].syncFromDevice() ||
         ring[_runtimeRxSlot].nbytes == 0 ||
-        ring[_runtimeRxSlot].address != static_cast<UInt32>(_htcReadyBuffer.dmaAddress()))
+        ring[_runtimeRxSlot].address != static_cast<UInt32>(_htcReadyBuffer.dmaAddress())){
+        ATH10K_LOG_ERROR_RL("wmi",64,"ce1-repost-descriptor slot=%u nbytes=%u address=0x%08x expected=0x%08x",
+            _runtimeRxSlot,ring[_runtimeRxSlot].nbytes,ring[_runtimeRxSlot].address,
+            static_cast<UInt32>(_htcReadyBuffer.dmaAddress()));
         return false;
+    }
 
     // The just-completed descriptor is no longer device-owned. The next
     // descriptor is posted at CE's current write index, matching the same
@@ -1355,15 +1388,20 @@ bool Ath10kPCIDevice::htcRepostRuntimeReceive()
     bzero(_htcReadyBuffer.virtualAddress(),
           static_cast<size_t>(_htcReadyBuffer.length()));
     OSSynchronizeIO();
-    if (!_htcReadyBuffer.syncForDevice() || !_ceDstRings[ce].syncForDevice())
+    if (!_htcReadyBuffer.syncForDevice() || !_ceDstRings[ce].syncForDevice()){
+        ATH10K_LOG_ERROR_RL("wmi",64,"ce1-repost-sync slot=%u bytes=%llu",slot,
+            static_cast<unsigned long long>(_htcReadyBuffer.length()));
         return false;
+    }
 
     const UInt32 base = Ath10k::ceBaseAddress(ce);
     const UInt32 doorbell = base + Ath10k::kCEDstWriteIndex;
     UInt32 writeback = 0xffffffffu;
     if (!_regs.write32(doorbell, next) ||
-        !_regs.read32(doorbell, writeback) || writeback != next)
+        !_regs.read32(doorbell, writeback) || writeback != next){
+        ATH10K_LOG_ERROR_RL("wmi",64,"ce1-repost-doorbell next=%u writeback=%u",next,writeback);
         return false;
+    }
 
     _runtimeRxSlot = slot;
     _runtimeRxNext = next;
@@ -1799,6 +1837,8 @@ bool Ath10kPCIDevice::runWMIBootstrap()
         if (_boot.fwIndicator & Ath10k::kFwIndicatorEventPending) {
             _boot.firmwareCrash = true;
             _wmi.status = "wmi-firmware-crash-indicated";
+            ATH10K_LOG_ERROR("wmi","firmware-crash stage=bootstrap indicator=0x%08x waited-ms=%u rx=%u credits=%u",
+                _boot.fwIndicator,_wmi.waitMs,_wmi.rxBytes,_wmi.credits.available);
             return false;
         }
         OSSynchronizeIO();
@@ -1838,13 +1878,19 @@ bool Ath10kPCIDevice::runWMIBootstrap()
             // Bound even an uninterrupted stream of valid AVAILABLE events.
             if (_wmi.availableCount >= 8) { _wmi.status = "wmi-event-limit"; return false; }
             if (_wmi.waitMs >= Ath10k::kWMIServiceReadyTimeoutMs) {
-                _wmi.status = "wmi-service-ready-timeout"; return false;
+                _wmi.status = "wmi-service-ready-timeout";
+                ATH10K_LOG_ERROR("wmi","bootstrap-timeout stage=service-ready waited-ms=%u event=%u available=%u rxCached=%u status=%s",
+                    _wmi.waitMs,_wmi.eventId,_wmi.availableCount,_wmi.rxCount,_wmi.status);
+                return false;
             }
             if (!repostWMIBuffer()) return false;
             desc=&ring[_wmi.slot];
         }
         if (_wmi.waitMs >= Ath10k::kWMIServiceReadyTimeoutMs) {
-            _wmi.status = "wmi-service-ready-timeout"; return false;
+            _wmi.status = "wmi-service-ready-timeout";
+            ATH10K_LOG_ERROR("wmi","bootstrap-timeout stage=service-ready waited-ms=%u rx=%u available=%u status=%s",
+                _wmi.waitMs,_wmi.rxBytes,_wmi.availableCount,_wmi.status);
+            return false;
         }
         IOSleep(1);
     }
@@ -1939,7 +1985,10 @@ bool Ath10kPCIDevice::runWMIInit()
             !_regs.read32(Ath10k::kQca6174RegisterLayout.fwIndicatorAddress,_boot.fwIndicator) ||
             _boot.fwIndicator==0xffffffffu) return false;
         if (_boot.fwIndicator&Ath10k::kFwIndicatorEventPending) {
-            _boot.firmwareCrash=true;_wmiInit.status="wmi-init-firmware-crash";return false;
+            _boot.firmwareCrash=true;_wmiInit.status="wmi-init-firmware-crash";
+            ATH10K_LOG_ERROR("wmi","firmware-crash stage=init indicator=0x%08x waited-ms=%u tx-consumed=%u ready=%u credits=%u",
+                _boot.fwIndicator,_wmiInit.waitMs,_wmiInit.txConsumed,_wmiInit.ready,_wmi.credits.available);
+            return false;
         }
         _wmiInit.txConsumed=read==_wmiInit.txNext;
         // Credit reports may arrive separately on CE1 or piggybacked on CE2.
@@ -1991,7 +2040,11 @@ bool Ath10kPCIDevice::runWMIInit()
         }
         if (_wmiInit.waitMs>=5000) {
             _wmiInit.status=!_wmiInit.txConsumed?"wmi-init-tx-timeout":
-                (!_wmiInit.ready?"wmi-ready-timeout":"wmi-credit-return-timeout");return false;
+                (!_wmiInit.ready?"wmi-ready-timeout":"wmi-credit-return-timeout");
+            ATH10K_LOG_ERROR("wmi","init-timeout status=%s waited-ms=%u tx-consumed=%u ready=%u credit-returned=%u credits=%u",
+                _wmiInit.status,_wmiInit.waitMs,_wmiInit.txConsumed,_wmiInit.ready,
+                _wmiInit.creditReturned,_wmi.credits.outstanding);
+            return false;
         }
         IOSleep(1);
     }
@@ -2629,10 +2682,20 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
         state.stopConsumed=read==state.stopNext;
         if(state.stopConsumed && !_wmi.credits.outstanding)state.txOwned=false;
     }
-    if (state.failed) {state.status="scan-firmware-failed";return state.status;}
+    if (state.failed) {
+        state.status="scan-firmware-failed";
+        ATH10K_LOG_ERROR("scan","firmware-failed id=0x%x events=%u mgmt=%u channel-info=%u visited=0x%llx elapsed-ms=%llu",
+            state.id,state.eventCount,state.mgmtCount,state.channelInfoCount,
+            static_cast<unsigned long long>(state.visitedMask),
+            static_cast<unsigned long long>(state.elapsedMs));
+        return state.status;
+    }
     if (state.elapsedMs>=Ath10k::kWMIScanHostMs) {
         state.status=!state.txConsumed?"scan-tx-timeout":
             (!state.creditReturned?"scan-credit-timeout":(!state.started?"scan-start-timeout":"scan-completion-timeout"));
+        ATH10K_LOG_ERROR("scan","timeout status=%s id=0x%x elapsed-ms=%llu tx-consumed=%u credit-returned=%u started=%u terminal=%u events=%u",
+            state.status,state.id,static_cast<unsigned long long>(state.elapsedMs),state.txConsumed,
+            state.creditReturned,state.started,state.terminal,state.eventCount);
         return state.status;
     }
     if (state.txConsumed && state.creditReturned && (state.started || state.cancelRequested) && state.terminal && (!state.stopSubmitted || state.stopConsumed)) {
@@ -2654,7 +2717,10 @@ const char *Ath10kPCIDevice::drainWMIRuntime()
     if (!_regs.read32(Ath10k::kQca6174RegisterLayout.fwIndicatorAddress,_boot.fwIndicator) ||
         _boot.fwIndicator==0xffffffffu) return "runtime-mmio-failed";
     if (_boot.fwIndicator&Ath10k::kFwIndicatorEventPending) {
-        _boot.firmwareCrash=true;return "runtime-firmware-crash";
+        _boot.firmwareCrash=true;
+        ATH10K_LOG_ERROR("wmi","firmware-crash stage=runtime indicator=0x%08x polls=%u rx=%u rejected=%u",
+            _boot.fwIndicator,_wmiLive.polls,_wmiLive.rxCount,_wmiLive.rejected);
+        return "runtime-firmware-crash";
     }
     UInt32 consumed=0;
     // Two CEs, one reusable DMA buffer each. Fair bounded drain under the gate.
@@ -2753,6 +2819,9 @@ bool Ath10kPCIDevice::preparePCIeBringupParity()
     }
 
     if (!prepareIRQParity()) {
+        ATH10K_LOG_ERROR("irq","prepare-failed index=%d type=%u msi-control=0x%04x intx-command=%04x pci-command=%04x",
+            _irqIndex,_irqType,_msiControlAfterRegister,_intxCommandBefore,
+            _pci?_pci->configRead16(kIOPCIConfigCommand):0xffffu);
         restoreASPM();
         IOLog("Ath10kMac: PCIe bring-up parity stopped: IRQ preparation failed\n");
         return false;
@@ -6036,24 +6105,35 @@ bool Ath10kPCIDevice::prepareHTCReadyReceive()
         !validateBMIPipeStructure(ce, before) ||
         (before.ctrl1 & Ath10k::kCECtrl1DmaxMask) != Ath10k::kHTCReadyBufferBytes ||
         before.dstWriteIndex >= entries || before.currentDstRead >= entries ||
-        before.dstWriteIndex != before.currentDstRead)
+        before.dstWriteIndex != before.currentDstRead){
+        ATH10K_LOG_ERROR("boot","htc-ready-ce-invalid ce=%u write=%u read=%u entries=%u ctrl1=0x%08x",
+            ce,before.dstWriteIndex,before.currentDstRead,entries,before.ctrl1);
         return false;
+    }
     if (!_regs.read32(Ath10k::kQca6174RegisterLayout.fwIndicatorAddress, _boot.fwIndicator) ||
-        _boot.fwIndicator == 0xffffffffu)
+        _boot.fwIndicator == 0xffffffffu){
+        ATH10K_LOG_ERROR("boot","htc-ready-fw-indicator-read-failed value=0x%08x",_boot.fwIndicator);
         return false;
+    }
     if (_boot.fwIndicator & Ath10k::kFwIndicatorEventPending) {
         _boot.firmwareCrash = true;
+        ATH10K_LOG_ERROR("boot","firmware-crash stage=htc-ready indicator=0x%08x",_boot.fwIndicator);
         return false;
     }
     if (!_htcReadyBuffer.allocated() &&
         !_htcReadyBuffer.allocate(Ath10k::kHTCReadyBufferBytes,
-                                 Ath10k::kCEDescriptorRingAlign, _dmaMapper))
+                                 Ath10k::kCEDescriptorRingAlign, _dmaMapper)){
+        ATH10K_LOG_ERROR("boot","htc-ready-buffer-allocation bytes=%u align=0x%x",
+            Ath10k::kHTCReadyBufferBytes,Ath10k::kCEDescriptorRingAlign);
         return false;
+    }
     if (_htcReadyBuffer.length() != Ath10k::kHTCReadyBufferBytes)
         return false;
     bzero(_htcReadyBuffer.virtualAddress(), static_cast<size_t>(_htcReadyBuffer.length()));
-    if (!_htcReadyBuffer.syncForDevice())
+    if (!_htcReadyBuffer.syncForDevice()){
+        ATH10K_LOG_ERROR("boot","htc-ready-buffer-sync bytes=%u",Ath10k::kHTCReadyBufferBytes);
         return false;
+    }
     _boot.rxSlot = before.dstWriteIndex;
     _boot.rxNext = Ath10k::ceRingNext(_boot.rxSlot, entries);
     _boot.rxRead = before.currentDstRead;
@@ -6062,15 +6142,20 @@ bool Ath10kPCIDevice::prepareHTCReadyReceive()
     bzero(desc, sizeof(*desc));
     desc->address = static_cast<UInt32>(_htcReadyBuffer.dmaAddress());
     OSSynchronizeIO();
-    if (!_ceDstRings[ce].syncForDevice())
+    if (!_ceDstRings[ce].syncForDevice()){
+        ATH10K_LOG_ERROR("boot","htc-ready-ring-sync ce=%u",ce);
         return false;
+    }
     // Separate from BMI ownership: CE1 is now reserved for firmware HTC,
     // while CE0 still has exactly one remaining command (BMI_DONE).
     _boot.rxOwned = true;
     const UInt32 doorbell = Ath10k::ceBaseAddress(ce) + Ath10k::kCEDstWriteIndex;
     if (!_regs.write32(doorbell, _boot.rxNext) ||
-        !_regs.read32(doorbell, _boot.rxWrite) || _boot.rxWrite != _boot.rxNext)
+        !_regs.read32(doorbell, _boot.rxWrite) || _boot.rxWrite != _boot.rxNext){
+        ATH10K_LOG_ERROR("boot","htc-ready-doorbell-failed ce=%u next=%u writeback=%u",
+            ce,_boot.rxNext,_boot.rxWrite);
         return false;
+    }
     _boot.rxPosted = true;
     IOLog("Ath10kMac: HTC READY RX ARMED CE1 slot=%u next=%u bytes=%u iovm=0x%08x fw-indicator=0x%08x\n",
           _boot.rxSlot, _boot.rxNext, Ath10k::kHTCReadyBufferBytes,
@@ -6099,6 +6184,8 @@ bool Ath10kPCIDevice::waitForHTCReady()
         if (_boot.fwIndicator & Ath10k::kFwIndicatorEventPending) {
             _boot.firmwareCrash = true;
             _boot.status = "firmware-crash-indicated";
+            ATH10K_LOG_ERROR("boot","firmware-crash stage=htc-ready-wait indicator=0x%08x ce1-read=%u next=%u waited-ms=%u",
+                _boot.fwIndicator,_boot.rxRead,_boot.rxNext,_boot.waitMs);
             return false;
         }
         _boot.status = "htc-ring-sync-failed";
@@ -6559,7 +6646,12 @@ bool Ath10kPCIDevice::probeTarget()
         if (bootOk) {
             runtimeOk = startRuntimeCEIRQ();
             if (!runtimeOk) {
+                const char *runtimeFailure=_runtimeStatus;
+                (void)runtimeFailure;
                 stopRuntimeCEIRQ();
+                ATH10K_LOG_ERROR("irq","runtime-start-failed stage=%s ce1=%u rx-slot=%u rx-next=%u host-ie=0x%08x misc-ie=0x%08x pcie-ie=0x%08x core-ctrl=0x%08x",
+                    runtimeFailure,_runtimeCE1Armed,_runtimeRxSlot,_runtimeRxNext,
+                    _runtimeLastHostIE,_runtimeLastMiscIE,_runtimeLastPCIeIntrEnable,_runtimeLastCoreCtrl);
                 _runtimeStatus = "runtime-start-failed";
             } else {
                 htcOk = runHTCServiceSetup();
@@ -6572,11 +6664,18 @@ bool Ath10kPCIDevice::probeTarget()
                     const bool wmiOk = runWMIBootstrap();
                     IOLog("Ath10kMac: Phase 3 bootstrap %s status=%s; WMI_INIT follows only on success\n",
                           wmiOk ? "PASS" : "FAILED", _wmi.status);
+                    if(!wmiOk)
+                        ATH10K_LOG_ERROR("wmi","bootstrap-failed status=%s event=%u rx=%u wait-ms=%u available=%u credits=%u",
+                            _wmi.status,_wmi.eventId,_wmi.rxBytes,_wmi.waitMs,_wmi.availableCount,_wmi.credits.available);
                     if (wmiOk) {
                         const bool initOk=runWMIInit();
                         runtimeOk = initOk && prepareWMIRuntime();
                         IOLog("Ath10kMac: WMI INIT %s status=%s persistent-receiver=%s\n",
                               initOk?"PASS":"FAILED",_wmiInit.status,runtimeOk?"prepared":"failed");
+                        if(!runtimeOk)
+                            ATH10K_LOG_ERROR("wmi","init-or-runtime-failed init=%s live=%s init-completed=%u tx-consumed=%u credits=%u rx-owned=%u quarantine=%u",
+                                _wmiInit.status,_wmiLive.status,_wmiInit.completed,_wmiInit.txConsumed,
+                                _wmi.credits.outstanding,_wmi.rxOwned,_dmaQuarantine);
                     } else runtimeOk = false;
                     if (!runtimeOk) stopRuntimeCEIRQ();
                 }
@@ -6770,6 +6869,13 @@ bool Ath10kPCIDevice::allocateCERings()
                 _ceRingFailureAlignment = _ceSrcRings[ceId].allocationFailureAlignment();
                 IOLog("Ath10kMac: CE%u src ring allocation ERROR entries=%u\n",
                       ceId, cfg.srcEntries);
+                ATH10K_LOG_ERROR("dma","ce-ring-allocation ce=%u dir=src entries=%u stage=%s status=0x%x bytes=%llu dma=0x%llx segment=0x%llx align=0x%llx",
+                    ceId,cfg.srcEntries,_ceRingAllocationFailureStage,
+                    static_cast<unsigned>(_ceRingAllocationFailureStatus),
+                    static_cast<unsigned long long>(_ceRingFailureRequestedBytes),
+                    static_cast<unsigned long long>(_ceRingFailureDMAAddress),
+                    static_cast<unsigned long long>(_ceRingFailureSegmentLength),
+                    static_cast<unsigned long long>(_ceRingFailureAlignment));
                 releaseCERings();
                 return false;
             }
@@ -6796,6 +6902,13 @@ bool Ath10kPCIDevice::allocateCERings()
                 _ceRingFailureAlignment = _ceDstRings[ceId].allocationFailureAlignment();
                 IOLog("Ath10kMac: CE%u dst ring allocation ERROR entries=%u\n",
                       ceId, cfg.dstEntries);
+                ATH10K_LOG_ERROR("dma","ce-ring-allocation ce=%u dir=dst entries=%u stage=%s status=0x%x bytes=%llu dma=0x%llx segment=0x%llx align=0x%llx",
+                    ceId,cfg.dstEntries,_ceRingAllocationFailureStage,
+                    static_cast<unsigned>(_ceRingAllocationFailureStatus),
+                    static_cast<unsigned long long>(_ceRingFailureRequestedBytes),
+                    static_cast<unsigned long long>(_ceRingFailureDMAAddress),
+                    static_cast<unsigned long long>(_ceRingFailureSegmentLength),
+                    static_cast<unsigned long long>(_ceRingFailureAlignment));
                 releaseCERings();
                 return false;
             }

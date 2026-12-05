@@ -163,6 +163,20 @@ make app
 
 kext 的 `Info.plist` 模板位于 `templates/Ath10kMac.kext/Contents/Info.plist`；`make kext` 会把它复制到 `build/out/Ath10kMac.kext`。
 
+调试日志默认开启，异常路径会以 `Ath10kMac: [tag]` 输出到内核日志：
+
+```sh
+make kext DEBUG_LOG=1 DEBUG_LEVEL=2   # 0=error, 1=warn, 2=info, 3=verbose
+make kext DEBUG_LOG=0                 # 编译期移除全部调试日志
+```
+
+日志只记录状态、计数、索引和错误码，不输出 SSID、BSSID、MAC、IP 或密钥。驱动稳定后可把 `DEBUG_LOG` 设为 `0`，再按需删除 `ATH10K_LOG_*` 调用。查看近期日志：
+
+```sh
+log show --last 10m --style compact --info --debug \
+  --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"'
+```
+
 GitHub Actions 会在 PR、分支 push（包括 PR 合并后的 main）和手动运行时同时构建 kext 与 app，并上传包含两者的 zip。
 
 固件源目录按芯片/硬件版本组织：
@@ -387,6 +401,20 @@ make app
 - App: `build/Ath10k Connectivity.app`
 
 The kext `Info.plist` template lives at `templates/Ath10kMac.kext/Contents/Info.plist`; `make kext` copies it into `build/out/Ath10kMac.kext`.
+
+Debug logging is enabled by default and writes anomaly records with an `Ath10kMac: [tag]` prefix:
+
+```sh
+make kext DEBUG_LOG=1 DEBUG_LEVEL=2   # 0=error, 1=warn, 2=info, 3=verbose
+make kext DEBUG_LOG=0                 # compile out every debug call
+```
+
+Logs contain state, counters, indexes, and error codes only; SSID, BSSID, MAC, IP, and key material are not printed. Once the driver is stable, set `DEBUG_LOG=0` and remove the `ATH10K_LOG_*` calls at your convenience. To inspect recent records:
+
+```sh
+log show --last 10m --style compact --info --debug \
+  --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"'
+```
 
 GitHub Actions builds both the kext and app on pull requests, branch pushes (including merges to main), and manual runs, then uploads a zip containing both.
 

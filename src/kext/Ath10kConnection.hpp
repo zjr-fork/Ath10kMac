@@ -239,7 +239,11 @@ inline bool connectionHasError(const ConnectionState &s){
 }
 inline void connectionFailure(ConnectionState &s,const char *reason){
     // Keep the first cause: a following UNMAP must not hide an AP's deauth.
-    if(!connectionHasError(s))s.error=reason;
+    if(!connectionHasError(s)){
+        s.error=reason;
+        ATH10K_LOG_WARN("conn","failure reason=%s stage=%u security=%u peers=%u channel=%u",
+            reason,static_cast<UInt32>(s.stage),s.securityPhase,s.peerCount,s.operatingChannel);
+    }
 }
 inline void wipeConnectionSecrets(ConnectionState &s){
     // Terminal association cleanup only; keep anti-reinstall caches during a live rekey.
@@ -373,7 +377,7 @@ inline void negotiateHighThroughput(ConnectionState &s){
     if(ATH10K_MAX_WIDTH>=40 && (apHT&2) && (a.htOp[1]&4) && (offset==1 || offset==3) &&
        secondary>0 && channelDefinitionAllowed(s.operatingChannel,
            static_cast<UInt32>((static_cast<int>(s.operatingChannel)+secondary)/2),40,s.regulatory.stationDFS)){
-        s.width=40;s.centerChannel=static_cast<UInt8>((s.operatingChannel+secondary)/2);}
+        s.width=40;s.centerChannel=static_cast<UInt8>((static_cast<int>(s.operatingChannel)+secondary)/2);}
     // Disabled SMPS is essential: zero CapInfo incorrectly advertises static SMPS.
     s.localHT=12|(ATH10K_MAX_WIDTH>=40?2:0);
     if(s.firmwareHT&2)s.localHT|=0x20;
@@ -403,7 +407,7 @@ inline void negotiateHighThroughput(ConnectionState &s){
         // Only explicitly allowed contiguous four-channel segments are used.
         const UInt32 c=primary80;bool valid=c>=6;
         bool primary=false;for(int delta=-6;delta<=6;delta+=4){const int ch=static_cast<int>(c)+delta;
-            if(ch<=14 || !wmiScanChannelAllowed(static_cast<UInt32>(ch)) || (!s.regulatory.stationDFS && channelNeedsDFS(ch)))valid=false;
+            if(ch<=14 || !wmiScanChannelAllowed(static_cast<UInt32>(ch)) || (!s.regulatory.stationDFS && channelNeedsDFS(static_cast<UInt32>(ch))))valid=false;
             if(ch==static_cast<int>(s.operatingChannel))primary=true;}
         if(valid && primary && channelDefinitionAllowed(s.operatingChannel,c,80,s.regulatory.stationDFS)){vhtWidth=80;vhtCenter=static_cast<UInt8>(c);}
     }
@@ -412,7 +416,7 @@ inline void negotiateHighThroughput(ConnectionState &s){
         // VHT20 MCS9 is invalid at 1/2SS; 40/80MHz support MCS0..9.
         // Capability covers future allowed widths; applied VHT20 rates are capped separately.
         const UInt16 mcs=ATH10K_MAX_WIDTH==20?1:2;
-        localMap=static_cast<UInt16>((localMap&~(3u<<(2*n)))|(mcs<<(2*n)));}
+        localMap=static_cast<UInt16>((localMap&~(3u<<(2*n)))|(static_cast<UInt32>(mcs)<<(2*n)));}
     s.vhtRxMap=intersectVHTMap(localMap,tx);s.vhtTxMap=intersectVHTMap(localMap,rx);
     const UInt16 commonMap=intersectVHTMap(s.vhtRxMap,s.vhtTxMap);
     s.phyReason="vht-basic-mcs-not-supported";
@@ -506,14 +510,17 @@ inline bool stationWatchdog(ConnectionState &s,UInt64 nowMs,bool scanActive){
     if(s.beaconWarning && !s.beaconWarningSinceMs)s.beaconWarningSinceMs=nowMs;
     const bool warningExpired=s.beaconWarning && nowMs>=s.beaconWarningSinceMs && nowMs-s.beaconWarningSinceMs>=5000;
     if(!warningExpired && (nowMs<s.lastBeaconMs || nowMs-s.lastBeaconMs<s.beaconTimeoutMs))return false;
-    ++s.beaconMisses;s.probe.active=true;s.probe.deadlineMs=nowMs;return true;
+    ++s.beaconMisses;
+    ATH10K_LOG_WARN("conn","beacon-miss count=%u timeout-ms=%u channel=%u stage=%u",
+        s.beaconMisses,s.beaconTimeoutMs,s.operatingChannel,static_cast<UInt32>(s.stage));
+    s.probe.active=true;s.probe.deadlineMs=nowMs;return true;
 }
 // Directed Probe Request. NO-IR/DFS channels use a passive response window instead.
 inline UInt32 buildAPProbe(UInt8 *f,UInt32 capacity,ConnectionState &s){
     if(!f || capacity<128 || s.ssidLength>32 || !s.ap.rateCount || s.ap.rateCount>32)return 0;
     htcZero(f,128);htcWriteLE16(f,0x40);
     for(UInt32 i=0;i<6;++i){f[4+i]=s.bssid[i];f[10+i]=s.local[i];f[16+i]=s.bssid[i];}
-    htcWriteLE16(f+22,(s.sequence++&0xfff)<<4);f[24]=0;f[25]=s.ssidLength;
+    htcWriteLE16(f+22,static_cast<UInt16>((s.sequence++&0xfff)<<4));f[24]=0;f[25]=s.ssidLength;
     UInt32 n=26;for(UInt32 i=0;i<s.ssidLength;++i)f[n++]=s.ssid[i];
     const UInt8 count=s.ap.rateCount<8?s.ap.rateCount:8;f[n++]=1;f[n++]=count;
     for(UInt32 i=0;i<count;++i)f[n++]=s.ap.rates[i];
@@ -532,7 +539,7 @@ inline UInt32 buildRadioMaintenance(UInt8 *f,UInt32 capacity,UInt8 endpoint,cons
     }else if(r.step==6 || r.step==10){n=24;cmd=0x9001;connTLV(f+12,108,8);htcWriteLE32(f+20,r.step==6 && r.targetPS?1:0);
     }else if(r.step==7){cmd=0x4003;connTLV(f+12,82,12);htcWriteLE32(f+20,s.operatingChannel<=14?3:4);htcWriteLE32(f+24,r.targetPower);
     }else {n=20;cmd=0x1d001;connTLV(f+12,149,4);htcWriteLE32(f+16,radioCookie(s));}
-    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,n-8);htcWriteLE32(f+8,cmd);return n;
+    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,static_cast<UInt16>(n-8));htcWriteLE32(f+8,cmd);return n;
 }
 inline const char *selectOpenBSS(ConnectionState &s,const WMIBSSCache &cache) {
     for(UInt32 i=0;i<cache.count;++i){
@@ -698,7 +705,7 @@ inline UInt32 buildStatsRequest(UInt8 *f,UInt32 capacity,UInt8 endpoint,const Co
     if(s.stats.step==1){connTLV(f+12,143,20);htcWriteLE32(f+16,1u|4u|8u);
         for(UInt32 i=0;i<6;++i)f[24+i]=s.bssid[i];}
     else {connTLV(f+12,149,4);htcWriteLE32(f+16,statsCookie(s));}
-    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,n-8);htcWriteLE32(f+8,s.stats.step==1?0x16001:0x1d001);return n;
+    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,static_cast<UInt16>(n-8));htcWriteLE32(f+8,s.stats.step==1?0x16001:0x1d001);return n;
 }
 inline UInt32 buildAPMaintenance(UInt8 *f,UInt32 capacity,UInt8 endpoint,const ConnectionState &s){
     const auto &m=s.maintenance;const auto &t=m.target;
@@ -718,7 +725,7 @@ inline UInt32 buildAPMaintenance(UInt8 *f,UInt32 capacity,UInt8 endpoint,const C
         const UInt32 params[]={0,0,7,8,26,44};
         const UInt32 values[]={0,0,t.slot,t.preamble,t.protection,1u|(t.protection?0x20u:0x10u)};
         htcWriteLE32(f+20,params[m.step]);htcWriteLE32(f+24,values[m.step]);}
-    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,bytes-8);htcWriteLE32(f+8,cmd);return bytes;
+    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,static_cast<UInt16>(bytes-8));htcWriteLE32(f+8,cmd);return bytes;
 }
 // Linux v6.12 TLV teardown: DOWN, key disable (cipher NONE), peer
 // delete/unmap, STOP/stopped, then ECHO. CE consumption alone is not completion.
@@ -806,7 +813,7 @@ inline UInt32 buildStationManagement(UInt8 *f,UInt32 capacity,const ConnectionSt
     }
     size_t stationRSNLength=0;const UInt8 *stationRSN=s.secure?AthSecurity::stationRSNForGroup(s.groupCipher,stationRSNLength):nullptr;
     if(s.secure&&!stationRSN)return 0;
-    const UInt32 tail=2+s.ap.rateCount+(s.ap.rateCount>8?2:0)+(s.secure?stationRSNLength:0)+
+    const UInt32 tail=2+s.ap.rateCount+(s.ap.rateCount>8?2:0)+(s.secure?static_cast<UInt32>(stationRSNLength):0)+
         (s.ap.wmmPresent?(s.ap.wmmVendor?9:3):0)+(s.htEnabled?28:0)+(s.vhtEnabled?17:0);
     if(tail>capacity-n)return 0;
     UInt32 first=s.ap.rateCount<8?s.ap.rateCount:8;f[n++]=1;f[n++]=static_cast<UInt8>(first);
@@ -1114,7 +1121,7 @@ inline UInt32 buildChannelSwitchWMI(UInt8 *f,UInt32 capacity,UInt8 endpoint,Conn
         htcWriteLE32(f+20,s.aid);for(UInt32 i=0;i<6;++i)f[24+i]=s.bssid[i];}
     else if(s.csa.phase==ChannelSwitchPhase::Barrier){cmd=0x1d001;connTLV(f+12,149,4);htcWriteLE32(f+16,channelSwitchCookie(s));}
     else return 0;
-    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,n-8);htcWriteLE32(f+8,cmd);return n;
+    f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,static_cast<UInt16>(n-8));htcWriteLE32(f+8,cmd);return n;
 }
 inline void receiveStationManagement(ConnectionState &s,const UInt8 *f,UInt32 bytes,UInt32 status,UInt32 rxChannel=0) {
     if(s.disconnect!=DisconnectStage::None || s.stage<LinkStage::Auth || s.stage==LinkStage::Failed || status&0x39u || bytes<24)return;
@@ -1167,13 +1174,21 @@ inline void receiveStationManagement(ConnectionState &s,const UInt8 *f,UInt32 by
     if(subtype==0xb0 && s.stage==LinkStage::Auth && s.submitted && bytes>=30){
         if(htcReadLE16(f+24)!=0 || htcReadLE16(f+26)!=2)return;
         s.associationStatus=htcReadLE16(f+28);
-        if(s.associationStatus){s.error="authentication-rejected";s.stage=LinkStage::Failed;}
+        if(s.associationStatus){
+            s.error="authentication-rejected";s.stage=LinkStage::Failed;
+            ATH10K_LOG_ERROR("conn","auth-rejected status=%u channel=%u",s.associationStatus,s.operatingChannel);
+        }
         else s.authReply=true;
     }
     if(subtype==0x10 && s.stage==LinkStage::Assoc && s.submitted && bytes>=30){
         s.associationStatus=htcReadLE16(f+26);
         UInt16 aid=htcReadLE16(f+28)&0x3fff;
-        if(s.associationStatus || aid==0 || aid>2007){s.error="association-rejected";s.stage=LinkStage::Failed;return;}
+        if(s.associationStatus || aid==0 || aid>2007){
+            s.error="association-rejected";s.stage=LinkStage::Failed;
+            ATH10K_LOG_ERROR("conn","assoc-rejected status=%u aid=%u channel=%u",
+                s.associationStatus,aid,s.operatingChannel);
+            return;
+        }
         // Validate all response IEs before accepting the AID.
         for(UInt32 p=30;p<bytes;){if(bytes-p<2 || f[p+1]>bytes-p-2)return;p+=2+f[p+1];}
         bool ratesSeen=false,extendedSeen=false,rsnSeen=false,responseEDCA=false,responseWMM=false,responseOM=false;
@@ -1186,7 +1201,12 @@ inline void receiveStationManagement(ConnectionState &s,const UInt8 *f,UInt32 by
                 if(id==1)ratesSeen=true;else extendedSeen=true;
                 for(UInt32 i=0;i<len;++i){
                     if(!supportedLegacyRate(v[i],s.operatingChannel>14)){
-                        if(v[i]&128){s.error="association-unsupported-basic-rate";s.stage=LinkStage::Failed;return;}continue;}
+                        if(v[i]&128){
+                            s.error="association-unsupported-basic-rate";s.stage=LinkStage::Failed;
+                            ATH10K_LOG_ERROR("conn","assoc-basic-rate-unsupported rate=0x%02x channel=%u",
+                                v[i],s.operatingChannel);
+                            return;
+                        }continue;}
                     responseRates[rateCount++]=v[i];}
             }
             if(id==48){if(rsnSeen || (s.secure && !AthSecurity::supportsWPA2(f+p,len+2)))return;rsnSeen=true;}
@@ -1217,6 +1237,8 @@ inline void receiveStationManagement(ConnectionState &s,const UInt8 *f,UInt32 by
                 if(id==192){if(vhtOp || len!=5 || v[0]>3)return;vhtOp=true;}
             }
             if(!ht || !(responseWMM || responseEDCA) || (s.vhtEnabled && !vht)){
+                ATH10K_LOG_ERROR("conn","assoc-ht-vht-unconfirmed ht=%u wmm=%u vht=%u wanted-vht=%u",
+                    ht,responseWMM||responseEDCA,vht,s.vhtEnabled);
                 s.error="association-ht-vht-not-confirmed";s.stage=LinkStage::Failed;return;
             }
             // Response can change AP EDCA/rate capabilities. Commit only after validation.
@@ -1241,9 +1263,18 @@ inline void receiveStationManagement(ConnectionState &s,const UInt8 *f,UInt32 by
             // VDEV_START already selected this channel definition. A changed
             // response requires a new association, never silently retune here.
             if(s.width!=offeredWidth || s.centerChannel!=offeredCenter || s.nss>offeredNSS){
-                s.error="association-channel-capability-changed";s.stage=LinkStage::Failed;return;}
+                s.error="association-channel-capability-changed";s.stage=LinkStage::Failed;
+                ATH10K_LOG_ERROR("conn","assoc-channel-changed width=%u/%u center=%u/%u nss=%u/%u",
+                    s.width,offeredWidth,s.centerChannel,offeredCenter,s.nss,offeredNSS);
+                return;
+            }
             s.localHT=offeredHT;s.localVHT=offeredLocalVHT;
-            if(!s.htEnabled || !s.htRateCount || (wantedVHT && (!s.vhtEnabled || (s.vhtMap&3)==3))){s.error="association-capability-changed";s.stage=LinkStage::Failed;return;}
+            if(!s.htEnabled || !s.htRateCount || (wantedVHT && (!s.vhtEnabled || (s.vhtMap&3)==3))){
+                s.error="association-capability-changed";s.stage=LinkStage::Failed;
+                ATH10K_LOG_ERROR("conn","assoc-capability-changed ht=%u rates=%u vht=%u wanted-vht=%u",
+                    s.htEnabled,s.htRateCount,s.vhtEnabled,wantedVHT);
+                return;
+            }
         }
         rememberNegotiatedRates(s);
         if(responseOM)recordAPOperatingMode(s,operatingMode);
@@ -1441,7 +1472,7 @@ inline UInt32 buildHTTPacket(UInt8 *f,UInt32 capacity,const UInt8 *packet,UInt32
     UInt32 prefetch=length<50?length:50;bytes=24+((prefetch+3u)&~3u);
     f[8]=1;f[9]=management?0x65:((s.secure && (s.portAuthorized || s.rekeyKind))?0x42:0x46); // HTT >=3: TX_FRM for both management and Ethernet.
     const UInt8 tid=management?17:txPriorityTID(s,packet,length);if(tid==255)return 0;
-    htcWriteLE16(f+10,static_cast<UInt16>(0x800u|(UInt16(tid)<<6))); // POSTPONED, TID bits 6..10
+    htcWriteLE16(f+10,static_cast<UInt16>(0x800u|(static_cast<UInt32>(tid)<<6))); // POSTPONED, TID bits 6..10
     htcWriteLE16(f+12,static_cast<UInt16>(length));htcWriteLE16(f+14,s.txId);
     htcWriteLE32(f+16,management?address:frags);htcWriteLE32(f+20,0xffff);
     for(UInt32 i=0;i<prefetch;++i)f[24+i]=packet[i];

@@ -63,6 +63,9 @@ bool Ath10kPCIDevice::finishRuntimePower()
     _runtimeWakeAsserted=_runtimePower.asserted;
     IOSimpleLockUnlockEnableInterrupt(_runtimeWakeLock,state);
     const bool aspm=runtimeASPM(false);
+    if(!awake || !aspm)
+        ATH10K_LOG_ERROR("power","runtime-finish-failed awake=%u aspm=%u asserted=%u failures=%u",
+            awake,aspm,_runtimePower.asserted,_runtimePower.failures);
     return awake && aspm;
 }
 const char *Ath10kPCIDevice::idleRuntimePower(bool pending,bool &asleep)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <IOKit/IOTypes.h>
+#include "Ath10kDebug.hpp"
 
 namespace Ath10k {
 
