@@ -85,8 +85,9 @@ IOReturn Ath10kPCIDevice::controlRequest(IOUserClient *client,const AthControl::
  // Keep this object alive if termination detaches its clients immediately.
  retain();
  IOReturn result=_wmiWorkLoop->runAction(controlAction,this,client,const_cast<AthControl::Request *>(r),o);
- if(result!=kIOReturnSuccess)
-   ATH10K_LOG_WARN("app","request-action-failed operation=%u result=0x%x",
+ // NotReady 是 App 轮询时的正常空结果，只有真正的异常返回才记录。
+ if(result!=kIOReturnSuccess && result!=kIOReturnNotReady)
+   ATH10K_LOG_WARN_RL("app",64,"request-action-failed operation=%u result=0x%x",
        r->operation,static_cast<unsigned>(result));
  if(result==kIOReturnSuccess && r->operation==AthControl::Restart){
   if(!terminate(kIOServiceRequired)){_reprobeRequested=false;result=kIOReturnNotReady;}
@@ -111,10 +112,10 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
         r.operation,static_cast<unsigned>(code),reason,static_cast<UInt32>(s.stage),s.securityPhase);
     return code;
   };
-  if(r.version!=version || r.length>512 || r.operation>RadioOptions)
+  if(r.version!=version || r.length>512 || r.operation>WiFiEnabled)
     return reject(kIOReturnBadArgument,"request-invalid");
  bzero(&o,sizeof(o));o.version=version;o.stage=static_cast<UInt32>(s.stage);o.phase=s.securityPhase;
- o.flags=128|512|((self->_wmiScan.attempted && !self->_wmiScan.completed)?256:0)|(s.disconnect!=Ath10k::DisconnectStage::None?64:0)|(self->_wmiLive.active?1:0)|(self->_wmiScan.completed?2:0)|(self->_networkLinkUp?4:0)|(s.txOwned?8:0)|(s.secure?16:0)|(s.eapolTxFailed?32:0);
+ o.flags=128|512|2048|(self->_networkEnabled?1024:0)|((self->_wmiScan.attempted && !self->_wmiScan.completed)?256:0)|(s.disconnect!=Ath10k::DisconnectStage::None?64:0)|(self->_wmiLive.active?1:0)|(self->_wmiScan.completed?2:0)|(self->_networkLinkUp?4:0)|(s.txOwned?8:0)|(s.secure?16:0)|(s.eapolTxFailed?32:0);
  o.count=self->_wmiBSS.count;bcopy(s.local,o.local,6);bcopy(s.bssid,o.bssid,6);
  if(s.stage==Ath10k::LinkStage::Disabled)bcopy(self->_wmiInit.mac,o.local,6);
  strlcpy(o.error,s.error,sizeof(o.error));
@@ -135,6 +136,22 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
  }
   if(!self->_wmiLive.active)return reject(kIOReturnNotReady,"runtime-inactive");
   if(s.disconnect!=Ath10k::DisconnectStage::None)return reject(kIOReturnBusy,"disconnect-active");
+ if(r.operation==WiFiEnabled){
+   if(self->_controlOwner && self->_controlOwner!=who)return reject(kIOReturnNotPermitted,"wifi-owner");
+   if(r.index>1 || r.length)return reject(kIOReturnBadArgument,"wifi-argument");
+  const bool enable=r.index!=0;
+  if(enable==self->_networkEnabled)return kIOReturnSuccess;
+  self->_networkEnabled=enable;
+  if(!enable){
+   if(s.stage!=Ath10k::LinkStage::Disabled){s.cancelRequested=true;s.portAuthorized=false;}
+   if(!self->_wmiScan.completed)self->_wmiScan.cancelRequested=true;
+   self->networkLink(false);
+  }else if(s.stage==Ath10k::LinkStage::Connected && !s.cancelRequested &&
+           (!s.secure || s.portAuthorized)){
+   self->networkLink(true);
+  }
+  self->publishConnection();return kIOReturnSuccess;
+ }
  if(r.operation==RadioOptions){
    if(self->_controlOwner && self->_controlOwner!=who)return reject(kIOReturnNotPermitted,"radio-owner");
    if(r.index>1 || r.length)return reject(kIOReturnBadArgument,"radio-argument");
@@ -142,19 +159,56 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
  }
  if(r.operation==Scan){
    if(self->_controlOwner && self->_controlOwner!=who)return reject(kIOReturnNotPermitted,"scan-owner");
-   if(r.index>1)return reject(kIOReturnBadArgument,"scan-argument");
+   if(r.index>2)return reject(kIOReturnBadArgument,"scan-argument");
   if(r.index==1){if(!self->_wmiScan.completed)self->_wmiScan.cancelRequested=true;return kIOReturnSuccess;}
+   if(r.index==2 && (s.stage!=Ath10k::LinkStage::Connected || !s.portAuthorized || !s.operatingChannel))
+    return reject(kIOReturnNotReady,"scan-quick-not-connected");
    if(self->_wmiEvents.rfKill)return reject(kIOReturnNotReady,"rfkill");
   if(s.stats.step || s.maintenance.step || s.radio.step || s.csa.phase!=Ath10k::ChannelSwitchPhase::Idle || !self->_wmiScan.completed || s.wmiOwned || s.txOwned || self->_wmi.credits.outstanding ||
      (s.stage!=Ath10k::LinkStage::Disabled && (s.stage!=Ath10k::LinkStage::Connected || !s.portAuthorized)))
     return reject(kIOReturnBusy,"scan-busy");
+  // The app supplies the macOS region code; an absent/unknown code keeps the
+  // configured regulatory policy. Never treat a locale region as a hardcoded
+  // country database entry.
+  char requestedCountry[3]{};
+  bool requestedCountryValid=false;
+  if(r.length>=2 && r.data[0] && r.data[1]){
+    requestedCountry[0]=static_cast<char>(r.data[0]);
+    requestedCountry[1]=static_cast<char>(r.data[1]);
+    if(requestedCountry[0]>='a' && requestedCountry[0]<='z')
+      requestedCountry[0]=static_cast<char>(requestedCountry[0]-('a'-'A'));
+    if(requestedCountry[1]>='a' && requestedCountry[1]<='z')
+      requestedCountry[1]=static_cast<char>(requestedCountry[1]-('a'-'A'));
+    requestedCountryValid=Ath10k::regulatoryCountry(requestedCountry)!=nullptr;
+  }
   // Do not build default cache/state temporaries on the kernel stack.
   // The reported double-fault frame matches the 28496-byte cache plus
   // call overhead. A shared prologue can reserve that temporary even for
   // read-only Status/Info calls that never execute the Scan branch.
   const UInt32 generation=self->_wmiScan.generation+1;
+  Ath10k::WMIBSS connectedBSS{};
+  bool keepConnected=false;
+  if(s.stage==Ath10k::LinkStage::Connected && s.portAuthorized){
+    UInt8 bssidNonzero=0;for(UInt32 i=0;i<6;++i)bssidNonzero|=s.bssid[i];
+    if(bssidNonzero)
+      for(UInt32 i=0;i<self->_wmiBSS.count;++i)
+        if(Ath10k::sameMAC(self->_wmiBSS.entries[i].bssid,s.bssid)){
+          connectedBSS=self->_wmiBSS.entries[i];keepConnected=true;break;
+        }
+  }
   Ath10k::resetInPlace(self->_wmiScan);self->_wmiScan.generation=generation;
+  self->_wmiScan.connectedQuick=r.index==2;
+  self->_wmiScan.connectedBand=0; // quick scan covers both 2.4 GHz and 5 GHz.
+  if(requestedCountryValid){
+    self->_wmiScan.scanCountry[0]=requestedCountry[0];
+    self->_wmiScan.scanCountry[1]=requestedCountry[1];
+    self->_wmiScan.scanCountryValid=true;
+  }
   self->_wmiScan.id=0xa000|((0x36+generation)&0xfff);Ath10k::resetInPlace(self->_wmiBSS);
+  if(keepConnected){
+    self->_wmiBSS.entries[0]=connectedBSS;
+    self->_wmiBSS.count=1;
+  }
   return kIOReturnSuccess;
  }
  if(r.operation==Connect){
@@ -196,7 +250,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
  if(r.operation==Abort){self->endWMIRuntime("app-disconnected-reload-required");return kIOReturnSuccess;}
   if(!s.secure || s.stage!=Ath10k::LinkStage::Connected)return reject(kIOReturnNotReady,"secure-link-required");
  if(r.operation==ReceiveEAPOL){
-   if(!s.eapolCount)return reject(kIOReturnNotReady,"eapol-empty");
+   if(!s.eapolCount)return kIOReturnNotReady;
   o.length=s.eapolLength[s.eapolRead];bcopy(s.eapolFrames[s.eapolRead],o.data,o.length);
   AthSecurity::wipe(s.eapolFrames[s.eapolRead],512);s.eapolRead=(s.eapolRead+1)%4;--s.eapolCount;return kIOReturnSuccess;
  }

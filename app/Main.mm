@@ -16,7 +16,7 @@ static const CGFloat kPanelMargin=16.0;
 static const CGFloat kCardInset=14.0;
 static const CGFloat kControlGap=8.0;
 static const CGFloat kActionWidthRatio=0.21;
-// Keep menu panels bounded; full text remains available as a tooltip.
+// Keep menu panels bounded.
 static NSString *TruncateMenuTextToWidth(NSString *text,CGFloat maxWidth){
  if(!text.length)return text;
  NSFont *font=[NSFont menuFontOfSize:0]?:[NSFont systemFontOfSize:NSFont.systemFontSize];
@@ -47,15 +47,139 @@ struct MacCrypto {
  static bool decrypt(const uint8_t *key,const uint8_t *in,uint8_t *out){size_t done=0;return CCCrypt(kCCDecrypt,kCCAlgorithmAES,kCCOptionECBMode,key,16,nullptr,in,16,out,16,&done)==kCCSuccess && done==16;}
 };
 static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
-@interface Controller:NSObject<NSApplicationDelegate> {
+// Map RSSI (-dBm) to the variable-value levels used by the system Wi-Fi symbol.
+static double SignalStrengthValue(int32_t dbm){
+ if(dbm==INT32_MIN || dbm>=-60)return 1.0;
+ if(dbm>=-75)return 0.5;
+ return 0.2;
+}
+static NSImage *WiFiStateImage(NSString *symbol,double value,CGFloat pointSize){
+ NSImage *image=nil;
+ if(@available(macOS 13.0,*))image=[NSImage imageWithSystemSymbolName:symbol variableValue:value accessibilityDescription:nil];
+ if(!image)image=[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+ NSImageSymbolConfiguration *configuration=[NSImageSymbolConfiguration configurationWithPointSize:pointSize weight:NSFontWeightRegular scale:NSImageSymbolScaleMedium];
+ if(configuration){NSImage *sized=[image imageWithSymbolConfiguration:configuration];if(sized)image=sized;}
+ [image setTemplate:YES];
+ return image;
+}
+static NSImage *WhiteSymbolImage(NSImage *image){
+ if(!image)return nil;
+ NSImage *white=[[NSImage alloc] initWithSize:image.size];
+ [white lockFocus];
+ [image drawInRect:NSMakeRect(0,0,image.size.width,image.size.height)];
+ [[NSColor whiteColor] setFill];
+ NSRectFillUsingOperation(NSMakeRect(0,0,image.size.width,image.size.height),NSCompositingOperationSourceIn);
+ [white unlockFocus];
+ [white setTemplate:NO];
+ return white;
+}
+static NSImage *SavedWiFiIcon(double signal,BOOL connected){
+ NSImage *image=[[NSImage alloc] initWithSize:NSMakeSize(24,24)];
+ [image lockFocus];
+ if(connected)[[NSColor colorWithSRGBRed:0.18 green:0.55 blue:1.0 alpha:1.0] setFill];
+ else [[NSColor.labelColor colorWithAlphaComponent:0.10] setFill];
+ [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(0,0,24,24)] fill];
+ NSImage *glyph=WiFiStateImage(@"wifi",signal,14);
+ if(glyph){
+  NSSize gs=glyph.size;
+  CGFloat scale=MIN(16.0/gs.width,16.0/gs.height);
+  NSSize target=NSMakeSize(floor(gs.width*scale),floor(gs.height*scale));
+  NSRect rect=NSMakeRect((24-target.width)/2,(24-target.height)/2,target.width,target.height);
+  if(connected){NSImage *white=WhiteSymbolImage(glyph);[white drawInRect:rect];}
+  else [glyph drawInRect:rect];
+ }
+ [image unlockFocus];
+ [image setTemplate:!connected];
+ return image;
+}
+// Menu rows are custom views so their accessory icons line up with the
+// submenu arrow column at the trailing edge of the menu.
+@interface WiFiMenuRowView : NSView
+@property(strong) NSTextField *label;
+@property(strong) NSImageView *iconView,*accessoryView;
+@property(strong) NSImage *wifiWhite,*accessoryWhite;
+@property(assign) BOOL connected;
+-(instancetype)initWithName:(NSString *)name signal:(double)signal connected:(BOOL)connected accessory:(NSInteger)accessory width:(CGFloat)width;
+@end
+@implementation WiFiMenuRowView
+-(instancetype)initWithName:(NSString *)name signal:(double)signal connected:(BOOL)connected accessory:(NSInteger)accessory width:(CGFloat)width {
+ self=[super initWithFrame:NSMakeRect(0,0,width,32)];
+ self.autoresizingMask=NSViewWidthSizable;_connected=connected;
+ _label=[[NSTextField alloc] initWithFrame:NSZeroRect];
+ _label.bezeled=NO;_label.editable=NO;_label.selectable=NO;_label.drawsBackground=NO;_label.bordered=NO;_label.focusRingType=NSFocusRingTypeNone;
+ _label.font=[NSFont menuFontOfSize:0];_label.stringValue=name;_label.textColor=NSColor.labelColor;_label.lineBreakMode=NSLineBreakByTruncatingTail;_label.maximumNumberOfLines=1;
+ [self addSubview:_label];
+ _iconView=[[NSImageView alloc] initWithFrame:NSZeroRect];_iconView.image=SavedWiFiIcon(signal,connected);_iconView.imageScaling=NSImageScaleProportionallyDown;[self addSubview:_iconView];
+ _wifiWhite=WhiteSymbolImage(WiFiStateImage(@"wifi",signal,14));
+ _accessoryView=[[NSImageView alloc] initWithFrame:NSZeroRect];
+ NSImage *acc=nil;
+ if(accessory==1){acc=[NSImage imageWithSystemSymbolName:@"chevron.right" accessibilityDescription:nil];NSImageSymbolConfiguration *c=[NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightSemibold scale:NSImageSymbolScaleMedium];if(c)acc=[acc imageWithSymbolConfiguration:c];}
+ else if(accessory==2){acc=[NSImage imageWithSystemSymbolName:@"lock.fill" accessibilityDescription:nil];NSImageSymbolConfiguration *c=[NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightMedium scale:NSImageSymbolScaleMedium];if(c)acc=[acc imageWithSymbolConfiguration:c];}
+ if(acc){[acc setTemplate:YES];_accessoryWhite=WhiteSymbolImage(acc);_accessoryView.image=acc;_accessoryView.imageScaling=NSImageScaleProportionallyUpOrDown;_accessoryView.contentTintColor=NSColor.secondaryLabelColor;[self addSubview:_accessoryView];}
+ return self;
+}
+-(void)layout {
+ [super layout];CGFloat width=NSWidth(self.bounds);
+ _iconView.frame=NSMakeRect(14,4,24,24);
+ _label.frame=NSMakeRect(44,8,MAX(0,width-84),16);
+ _accessoryView.frame=NSMakeRect(width-27,9,14,14);
+}
+-(BOOL)acceptsFirstMouse:(NSEvent *)event {(void)event;return YES;}
+-(void)mouseDown:(NSEvent *)event {(void)event;}
+-(void)mouseUp:(NSEvent *)event {
+ NSPoint point=[self convertPoint:event.locationInWindow fromView:nil];
+ NSMenuItem *item=self.enclosingMenuItem;
+ if(!NSPointInRect(point,self.bounds)){[item.menu cancelTracking];return;}
+ if(!item.enabled)return;
+ NSMenu *menu=item.menu;NSMenu *sub=item.submenu;SEL action=item.action;id target=item.target;
+ if(sub){NSPoint screen=[NSEvent mouseLocation];[menu cancelTracking];[sub popUpMenuPositioningItem:nil atLocation:screen inView:nil];return;}
+ [menu cancelTracking];
+ if(action)[NSApp sendAction:action to:target from:item];
+}
+-(void)drawRect:(NSRect)dirtyRect {
+ NSMenuItem *item=self.enclosingMenuItem;BOOL highlighted=item.highlighted&&item.enabled;
+ if(highlighted){
+  NSBezierPath *selection=[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,5,1) xRadius:5 yRadius:5];
+  [NSColor.selectedMenuItemColor setFill];[selection fill];
+ }
+ _label.textColor=highlighted?NSColor.selectedMenuItemTextColor:(item.enabled?NSColor.labelColor:NSColor.disabledControlTextColor);
+ _iconView.hidden=highlighted;_accessoryView.hidden=highlighted;
+ _iconView.contentTintColor=_connected?nil:(item.enabled?NSColor.secondaryLabelColor:NSColor.disabledControlTextColor);
+ _accessoryView.contentTintColor=item.enabled?NSColor.secondaryLabelColor:NSColor.disabledControlTextColor;
+ if(highlighted){
+  if(_wifiWhite){NSRect r=_iconView.frame;NSSize sz=_wifiWhite.size;CGFloat sc=MIN(16.0/sz.width,16.0/sz.height);NSSize t=NSMakeSize(sz.width*sc,sz.height*sc);[_wifiWhite drawInRect:NSMakeRect(NSMidX(r)-t.width/2,NSMidY(r)-t.height/2,t.width,t.height)];}
+  if(_accessoryWhite){NSRect r=_accessoryView.frame;NSSize sz=_accessoryWhite.size;CGFloat sc=MIN(NSWidth(r)/sz.width,NSHeight(r)/sz.height);NSSize t=NSMakeSize(sz.width*sc,sz.height*sc);[_accessoryWhite drawInRect:NSMakeRect(NSMidX(r)-t.width/2,NSMidY(r)-t.height/2,t.width,t.height)];}
+ }
+ [super drawRect:dirtyRect];
+}
+@end
+@interface MenuTextRowView : NSView
+@property(strong) NSTextField *label;
+-(instancetype)initWithTitle:(NSString *)title width:(CGFloat)width;
+@end
+@implementation MenuTextRowView
+-(instancetype)initWithTitle:(NSString *)title width:(CGFloat)width {
+ self=[super initWithFrame:NSMakeRect(0,0,width,22)];self.autoresizingMask=NSViewWidthSizable;
+ _label=[[NSTextField alloc] initWithFrame:NSZeroRect];_label.bezeled=NO;_label.editable=NO;_label.selectable=NO;_label.drawsBackground=NO;_label.bordered=NO;_label.focusRingType=NSFocusRingTypeNone;
+ _label.font=[NSFont menuFontOfSize:0];_label.stringValue=title;_label.textColor=NSColor.labelColor;_label.lineBreakMode=NSLineBreakByTruncatingTail;_label.maximumNumberOfLines=1;[self addSubview:_label];
+ return self;
+}
+-(void)layout{[super layout];_label.frame=NSMakeRect(14,3,MAX(0,NSWidth(self.bounds)-28),16);}
+-(BOOL)acceptsFirstMouse:(NSEvent *)event{(void)event;return YES;}
+-(void)mouseDown:(NSEvent *)event{(void)event;}
+-(void)mouseUp:(NSEvent *)event{NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];NSMenuItem *item=self.enclosingMenuItem;if(!NSPointInRect(p,self.bounds)){[item.menu cancelTracking];return;}if(!item.enabled)return;NSMenu *m=item.menu;SEL a=item.action;id t=item.target;[m cancelTracking];if(a)[NSApp sendAction:a to:t from:item];}
+-(void)drawRect:(NSRect)dirtyRect{NSMenuItem *item=self.enclosingMenuItem;BOOL h=item.highlighted&&item.enabled;if(h){NSBezierPath *s=[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,5,0) xRadius:5 yRadius:5];[NSColor.selectedMenuItemColor setFill];[s fill];}_label.textColor=h?NSColor.selectedMenuItemTextColor:(item.enabled?NSColor.labelColor:NSColor.disabledControlTextColor);[super drawRect:dirtyRect];}
+@end
+@interface Controller:NSObject<NSApplicationDelegate,NSMenuDelegate,NSWindowDelegate> {
  NSWindow *_window;
  NSStatusItem *_statusItem;
  NSMenu *_statusMenu;
- NSMenuItem *_menuHeading,*_menuProgress;
+ NSMenuItem *_menuHeading;
  NSPopUpButton *_networks;
  NSSecureTextField *_password;
  NSTextField *_status,*_statusHeading;
- NSButton *_connect,*_disconnect,*_refresh,*_remember,*_copyNetworkDetails;
+ NSButton *_connect,*_disconnect,*_refresh,*_remember,*_copyNetworkDetails,*_launchAtLogin;
+ NSProgressIndicator *_networkScanSpinner;
  NSMutableArray<NSData *> *_rows;
  NSTimer *_timer;
  io_connect_t _driver;
@@ -63,16 +187,22 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  uint8_t _pending[160];size_t _pendingLength;
  uint8_t _pendingRekeyKeys[AthSecurity::Supplicant<MacCrypto>::keyPayloadLength];uint32_t _pendingRekeyOperation;
  NSString *_pendingSSID,*_passwordForSave,*_connectedSSID;
- NSString *_menuProgressText;
+ NSString *_pendingSwitchSSID,*_pendingSwitchPassword;
  NSTimeInterval _scanStartedAt,_pendingEAPOLSince;
  NSTimeInterval _wakeNextCheckAt,_wakeDeadline;
- NSUInteger _iconFrame,_wakeRestartAttempts;
+ NSTimeInterval _lastPanelScanAt,_panelScanRetryAt;
+ NSTimeInterval _lastSignalQueryAt;
+ int32_t _signalDbm;
+ NSUInteger _wakeRestartAttempts;
+ NSUInteger _panelScanRetries,_statusIconCycle;
+ BOOL _statusIconAnimating;
  BOOL _disconnecting,_rekeyKeysReady,_rekeyResponsePending,_securityHold;
  BOOL _session,_secure,_keysSubmitted,_m4Sent,_authorized,_failed,_scanInProgress,_waitingForDriver,_waitingForInitialScan,_autoConnectAttempted,_didSaveCredentials,_menuShowsConnected,_wakeRecoveryPending,_wakeRestartIssued;
 }
 -(void)updateMenuProgress:(NSString *)text;
 -(void)rebuildStatusMenu;
 -(void)updateStatusIcon;
+-(void)updateScanSpinner;
 -(void)clearRekeyState;
 -(kern_return_t)openDriver;
 -(void)beginRecoveryWithHeading:(NSString *)heading message:(NSString *)message;
@@ -80,6 +210,10 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
 -(void)workspaceDidWake:(NSNotification *)note;
 -(void)recoverAfterWake;
 -(void)initialScanOrLoad;
+-(void)autoScanForPanel;
+-(void)fillScanCountry:(AthControl::Request &)request;
+-(NSAttributedString *)networkTitleForSSID:(NSString *)ssid needsPassword:(BOOL)needsPassword width:(CGFloat)width;
+-(BOOL)networkData:(NSData *)candidate isBetterThan:(NSData *)current;
 -(NSInteger)rowIndexForSSID:(NSString *)ssid;
 -(void)selectNetworkForSSID:(NSString *)ssid;
 -(void)selectNetworkData:(NSData *)data;
@@ -185,7 +319,7 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  for(NSUInteger i=0;i<items.count;++i)if(items[i].representedObject==data){[_networks selectItemAtIndex:(NSInteger)i];_copyNetworkDetails.enabled=YES;return;}
 }
 -(void)networkSelectionChanged:(id)sender {
- (void)sender;if(_session)return;
+ (void)sender;
  NSData *data=_networks.selectedItem.representedObject;
  if(![data isKindOfClass:NSData.class]||[_rows indexOfObjectIdenticalTo:data]==NSNotFound)return;
  _copyNetworkDetails.enabled=YES;
@@ -206,7 +340,7 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
  _wakeRecoveryPending=YES;_wakeRestartIssued=NO;_wakeRestartAttempts=0;_wakeDeadline=now+120.0;_wakeNextCheckAt=now;
  _failed=NO;_scanInProgress=NO;_waitingForInitialScan=NO;
- _connect.enabled=NO;_networks.enabled=NO;_password.enabled=NO;_refresh.enabled=NO;
+ _connect.enabled=YES;_networks.enabled=YES;_password.enabled=YES;_refresh.enabled=YES;
  _statusHeading.stringValue=heading;_status.stringValue=message;
  [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
 }
@@ -267,7 +401,7 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
   [self requestSafeAdapterRestartAt:now];return;
  }
  _wakeRecoveryPending=NO;_autoConnectAttempted=NO;
- if(status.flags&4){_menuShowsConnected=YES;_statusHeading.stringValue=L(@"Wi-Fi restored");_status.stringValue=L(@"The driver kept the connection through wake.");_connect.enabled=NO;_disconnect.enabled=YES;_networks.enabled=NO;_password.enabled=NO;_refresh.enabled=NO;}
+ if(status.flags&4){_menuShowsConnected=YES;_statusHeading.stringValue=L(@"Wi-Fi restored");_status.stringValue=L(@"The driver kept the connection through wake.");_disconnect.enabled=YES;}
  else if(status.stage!=0){
   if(!_session){[self requestSafeAdapterRestartAt:now];return;}
   kern_return_t abortResult=[self call:AthControl::Abort request:nullptr response:nullptr];
@@ -313,69 +447,110 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
   default:return L(@"Waiting for the device and router to finish connecting…");
  }
 }
+-(void)updateScanSpinner {
+ if(!_networkScanSpinner)return;
+ if(_scanInProgress){
+  _networkScanSpinner.hidden=NO;
+  [_networkScanSpinner startAnimation:nil];
+ }else{
+  [_networkScanSpinner stopAnimation:nil];
+  _networkScanSpinner.hidden=YES;
+ }
+}
 -(void)updateStatusIcon {
  if(!_statusItem.button)return;
  BOOL connected=_session&&_menuShowsConnected&&!_disconnecting;
- BOOL connecting=!_failed&&(_waitingForDriver||_waitingForInitialScan||_scanInProgress||_disconnecting||(_session&&!_disconnecting&&!connected)||_wakeRecoveryPending);
- NSImage *image=[[NSImage alloc] initWithSize:NSMakeSize(18,18)];[image lockFocus];
- NSColor *ink=NSColor.labelColor;
- CGFloat alpha[3]={1,1,1};
- if(connecting){NSUInteger frame=_iconFrame++%6;alpha[0]=(frame==0||frame==1||frame==2)?1.0:0.22;alpha[1]=(frame==1||frame==2||frame==3)?1.0:0.22;alpha[2]=(frame==2||frame==3||frame==4)?1.0:0.22;}
- else if(!connected||_failed){alpha[0]=0.38;alpha[1]=0.38;alpha[2]=0.38;}
- for(NSUInteger i=0;i<3;++i){NSBezierPath *arc=[NSBezierPath bezierPath];arc.lineWidth=1.5;arc.lineCapStyle=NSLineCapStyleRound;
-  CGFloat radii[3]={4.4,7.6,10.8};[arc appendBezierPathWithArcWithCenter:NSMakePoint(9,2.5) radius:radii[i] startAngle:45 endAngle:135];
-  [[ink colorWithAlphaComponent:alpha[i]] setStroke];[arc stroke];}
- NSBezierPath *dot=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(8,1.5,2,2)];[ink setFill];[dot fill];
- if(!connected||_failed){NSBezierPath *slash=[NSBezierPath bezierPath];slash.lineWidth=1.7;slash.lineCapStyle=NSLineCapStyleRound;[slash moveToPoint:NSMakePoint(3,3)];[slash lineToPoint:NSMakePoint(15,15)];[ink setStroke];[slash stroke];}
- [image unlockFocus];[image setTemplate:YES];_statusItem.button.image=image;
- NSString *tip=connected?[NSString stringWithFormat:L(@"Connected to %@"),_connectedSSID?:L(@"Wi-Fi")]:(_disconnecting?L(@"Disconnecting from Wi-Fi"):(_wakeRecoveryPending?L(@"Restoring Wi-Fi after wake"):(connecting?(_waitingForDriver?L(@"Starting Ath10k Wi-Fi"):L(@"Connecting to Wi-Fi")):(_failed?L(@"Wi-Fi connection needs attention"):L(@"Ath10k Wi-Fi disconnected")))));
- _statusItem.button.toolTip=tip;
+ BOOL animating=!_failed&&(_waitingForDriver||_waitingForInitialScan||_scanInProgress||(_session&&!_disconnecting&&!connected));
+ BOOL unavailable=_failed||!_driver;
+ BOOL animateIcon=animating&&!unavailable;
+ if(animateIcon&&!_statusIconAnimating){_statusIconCycle=0;_statusIconAnimating=YES;}
+ if(!animateIcon)_statusIconAnimating=NO;
+ NSString *symbol=unavailable?@"wifi.exclamationmark":@"wifi";
+ double value=1.0;
+ if(animateIcon){
+  switch(_statusIconCycle%3){
+   case 0:value=0.2;break;
+   case 1:value=0.5;break;
+   default:value=1.0;break;
+  }
+ }else if(connected){
+  value=SignalStrengthValue(_signalDbm);
+ }
+ NSImage *image=WiFiStateImage(symbol,value,14);
+ _statusItem.button.image=image;
 }
 -(void)updateMenuProgress:(NSString *)text {
- if(![text isEqualToString:_menuProgressText]){_menuProgressText=[text copy];if(_menuProgress){_menuProgress.title=TruncateMenuText(_menuProgressText);_menuProgress.toolTip=_menuProgressText;}}
- if(_menuHeading){NSString *summary=_failed?L(@"Wi-Fi needs attention"):(_wakeRecoveryPending?L(@"Restoring Wi-Fi after wake"):(_session?(_disconnecting?L(@"Disconnecting…"):(_menuShowsConnected?[NSString stringWithFormat:L(@"Connected to %@"),_connectedSSID?:L(@"network")]:[NSString stringWithFormat:L(@"Connecting to %@"),_connectedSSID?:L(@"network")])):L(@"Ath10k Wi-Fi")));_menuHeading.title=TruncateMenuText(summary);_menuHeading.toolTip=summary;}
+ (void)text;
+ if(_menuHeading){
+  NSString *summary=_failed?L(@"Wi-Fi needs attention"):(_wakeRecoveryPending?L(@"Restoring Wi-Fi after wake"):(_session?(_disconnecting?L(@"Disconnecting…"):(_menuShowsConnected?[NSString stringWithFormat:L(@"Connected to %@"),_connectedSSID?:L(@"network")]:[NSString stringWithFormat:L(@"Connecting to %@"),_connectedSSID?:L(@"network")])):L(@"Ath10k Wi-Fi")));
+  _menuHeading.title=TruncateMenuText(summary);
+ }
  [self updateStatusIcon];
+}
+-(void)menuWillOpen:(NSMenu *)menu {
+ if(menu!=_statusMenu)return;
+ [self autoScanForPanel];
 }
 -(void)rebuildStatusMenu {
  if(!_statusItem)return;
- NSMenu *menu=[[NSMenu alloc] initWithTitle:L(@"Ath10k Wi-Fi")];
+ NSMenu *menu=_statusMenu;
+ if(!menu){menu=[[NSMenu alloc] initWithTitle:L(@"Ath10k Wi-Fi")];_statusMenu=menu;}
+ [menu removeAllItems];
  NSString *summary=_failed?L(@"Wi-Fi needs attention"):(_wakeRecoveryPending?L(@"Restoring Wi-Fi after wake"):(_session?(_disconnecting?L(@"Disconnecting…"):(_menuShowsConnected?[NSString stringWithFormat:L(@"Connected to %@"),_connectedSSID?:L(@"network")]:[NSString stringWithFormat:L(@"Connecting to %@"),_connectedSSID?:L(@"network")])):L(@"Ath10k Wi-Fi")));
- _menuHeading=[[NSMenuItem alloc] initWithTitle:TruncateMenuText(summary) action:nil keyEquivalent:@""];_menuHeading.toolTip=summary;_menuHeading.enabled=NO;[menu addItem:_menuHeading];
- NSString *progressTitle=_menuProgressText?:(_waitingForDriver?L(@"Wi-Fi adapter is starting…"):(_failed?L(@"Connection needs attention"):L(@"Ready")));
- _menuProgress=[[NSMenuItem alloc] initWithTitle:TruncateMenuText(progressTitle) action:nil keyEquivalent:@""];_menuProgress.toolTip=progressTitle;_menuProgress.enabled=NO;[menu addItem:_menuProgress];
- if(_failed){NSMenuItem *retry=[[NSMenuItem alloc] initWithTitle:L(@"Retry Wi-Fi") action:@selector(retryConnection:) keyEquivalent:@""];retry.target=self;retry.enabled=_driver!=0;[menu addItem:retry];}
- NSMenuItem *scan=[[NSMenuItem alloc] initWithTitle:_scanInProgress?L(@"Scanning…"):L(@"Scan Networks…") action:@selector(refresh:) keyEquivalent:@""];
- scan.target=self;scan.enabled=_driver&&!_session&&!_scanInProgress&&!_waitingForDriver&&!_waitingForInitialScan&&!_wakeRecoveryPending;[menu addItem:scan];[menu addItem:NSMenuItem.separatorItem];
+ _menuHeading=[[NSMenuItem alloc] initWithTitle:TruncateMenuText(summary) action:nil keyEquivalent:@""];_menuHeading.enabled=NO;[menu addItem:_menuHeading];
+ [menu addItem:NSMenuItem.separatorItem];
+ if(_failed){NSMenuItem *retry=[[NSMenuItem alloc] initWithTitle:L(@"Retry Wi-Fi") action:@selector(retryConnection:) keyEquivalent:@""];retry.target=self;retry.enabled=_driver!=0;[menu addItem:retry];[menu addItem:NSMenuItem.separatorItem];}
  NSArray<NSString *> *profiles=[self savedNetworks];
- if(profiles.count){NSMenuItem *savedHeading=[[NSMenuItem alloc] initWithTitle:L(@"Saved Networks · preferred first") action:nil keyEquivalent:@""];savedHeading.enabled=NO;[menu addItem:savedHeading];
-  for(NSString *ssid in profiles){NSInteger row=[self rowIndexForSSID:ssid];NSString *profileTitle=row==NSNotFound?[NSString stringWithFormat:L(@"%@  ·  not in range"),ssid]:ssid;NSMenuItem *profile=[[NSMenuItem alloc] initWithTitle:TruncateMenuText(profileTitle) action:nil keyEquivalent:@""];profile.toolTip=profileTitle;
-   NSMenu *actions=[[NSMenu alloc] initWithTitle:ssid];NSMenuItem *connect=[[NSMenuItem alloc] initWithTitle:L(@"Connect") action:@selector(connectSavedNetwork:) keyEquivalent:@""];connect.target=self;connect.representedObject=ssid;connect.enabled=row!=NSNotFound;[actions addItem:connect];
+ NSMutableArray<NSString *> *savedInRange=[NSMutableArray array];
+ for(NSString *ssid in profiles)if([self rowIndexForSSID:ssid]!=NSNotFound)[savedInRange addObject:ssid];
+ if(savedInRange.count){NSMenuItem *savedHeading=[[NSMenuItem alloc] initWithTitle:L(@"Saved Networks") action:nil keyEquivalent:@""];savedHeading.enabled=NO;[menu addItem:savedHeading];
+  for(NSString *ssid in savedInRange){NSInteger row=[self rowIndexForSSID:ssid];BOOL profileConnected=_menuShowsConnected&&[_connectedSSID isEqualToString:ssid];const uint8_t *b=static_cast<const uint8_t *>(_rows[(NSUInteger)row].bytes);uint32_t snr=_rows[(NSUInteger)row].length>=8?readLE32(b+_rows[(NSUInteger)row].length-8):0;double signal=SignalStrengthValue((int32_t)snr-95);NSMenuItem *profile=[[NSMenuItem alloc] initWithTitle:TruncateMenuText(ssid) action:nil keyEquivalent:@""];profile.view=[[WiFiMenuRowView alloc] initWithName:ssid signal:signal connected:profileConnected accessory:1 width:300];
+   NSMenu *actions=[[NSMenu alloc] initWithTitle:ssid];NSMenuItem *connect=[[NSMenuItem alloc] initWithTitle:L(@"Connect") action:@selector(connectSavedNetwork:) keyEquivalent:@""];connect.target=self;connect.representedObject=ssid;connect.enabled=YES;[actions addItem:connect];
    NSMenuItem *preferred=[[NSMenuItem alloc] initWithTitle:L(@"Make Preferred") action:@selector(makePreferredNetwork:) keyEquivalent:@""];preferred.target=self;preferred.representedObject=ssid;preferred.state=[profiles.firstObject isEqualToString:ssid]?NSControlStateValueOn:NSControlStateValueOff;[actions addItem:preferred];
    [actions addItem:NSMenuItem.separatorItem];NSMenuItem *forget=[[NSMenuItem alloc] initWithTitle:L(@"Forget Network") action:@selector(forgetNetworkFromMenu:) keyEquivalent:@""];forget.target=self;forget.representedObject=ssid;[actions addItem:forget];profile.submenu=actions;[menu addItem:profile];
   }
   [menu addItem:NSMenuItem.separatorItem];
  }
- NSMenuItem *section=[[NSMenuItem alloc] initWithTitle:L(@"Nearby Networks") action:nil keyEquivalent:@""];section.enabled=NO;[menu addItem:section];
+ NSMenuItem *section=[NSMenuItem new];
+ section.enabled=NO;
+ NSView *headingView=[[NSView alloc] initWithFrame:NSMakeRect(0,0,300,20)];
+ headingView.autoresizingMask=NSViewWidthSizable;
+ NSTextField *headingLabel=[NSTextField labelWithString:L(@"Nearby Networks")];
+ headingLabel.font=[NSFont menuFontOfSize:0];headingLabel.textColor=NSColor.disabledControlTextColor;[headingLabel sizeToFit];
+ headingLabel.frame=NSMakeRect(14,2,headingLabel.frame.size.width,16);
+ [headingView addSubview:headingLabel];
+ NSProgressIndicator *spinner=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(300-28,3,14,14)];
+ spinner.style=NSProgressIndicatorStyleSpinning;spinner.controlSize=NSControlSizeSmall;
+ spinner.autoresizingMask=NSViewMinXMargin;
+ spinner.usesThreadedAnimation=YES;spinner.displayedWhenStopped=NO;spinner.alphaValue=0.5;
+ spinner.hidden=!_scanInProgress;
+ if(_scanInProgress)[spinner startAnimation:nil];
+ [headingView addSubview:spinner];section.view=headingView;
+ [menu addItem:section];
  if(!_rows.count){NSMenuItem *empty=[[NSMenuItem alloc] initWithTitle:L(@"Scan to find networks") action:nil keyEquivalent:@""];empty.enabled=NO;[menu addItem:empty];}
- for(NSUInteger i=0;i<_rows.count;++i){const uint8_t *b=static_cast<const uint8_t *>(_rows[i].bytes);NSString *ssid=[self ssidForRow:b]?:L(@"Hidden network");
-  NSString *security=[self securityForRow:b length:_rows[i].length];
-  BOOL saved=[profiles containsObject:ssid];NSString *title=[NSString stringWithFormat:L(@"%@%@  ·  %@  ·  Ch %u"),saved?@"★ ":@"",ssid,security,b[40]];
-  NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:TruncateMenuText(title) action:@selector(selectNetworkFromMenu:) keyEquivalent:@""];item.toolTip=title;
-  item.target=self;item.representedObject=_rows[i];item.state=(_menuShowsConnected&&[_connectedSSID isEqualToString:ssid])?NSControlStateValueOn:NSControlStateValueOff;item.enabled=!b[1]||b[41];[menu addItem:item];
+ BOOL addedNearby=NO;NSUInteger nearbyCount=0;
+ for(NSUInteger i=0;i<_rows.count&&nearbyCount<10;++i){const uint8_t *b=static_cast<const uint8_t *>(_rows[i].bytes);NSString *ssid=[self ssidForRow:b]?:L(@"Hidden network");
+  if([profiles containsObject:ssid])continue;
+  NSString *title=ssid;
+  NSString *displayTitle=TruncateMenuTextToWidth(title,220.0);
+  BOOL checked=_menuShowsConnected&&[_connectedSSID isEqualToString:ssid];
+  uint32_t snr=_rows[i].length>=8?readLE32(b+_rows[i].length-8):0;
+  double signal=SignalStrengthValue((int32_t)snr-95);
+  NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:displayTitle action:@selector(selectNetworkFromMenu:) keyEquivalent:@""];
+  item.view=[[WiFiMenuRowView alloc] initWithName:displayTitle signal:signal connected:checked accessory:(b[1]?2:0) width:300];
+  item.target=self;item.representedObject=_rows[i];item.enabled=!b[1]||b[41];[menu addItem:item];addedNearby=YES;++nearbyCount;
  }
+ if(_rows.count&&!addedNearby){NSMenuItem *empty=[[NSMenuItem alloc] initWithTitle:L(@"No other networks nearby") action:nil keyEquivalent:@""];empty.enabled=NO;[menu addItem:empty];}
  [menu addItem:NSMenuItem.separatorItem];
- NSMenuItem *disconnect=[[NSMenuItem alloc] initWithTitle:L(@"Disconnect") action:@selector(disconnect:) keyEquivalent:@""];disconnect.target=self;disconnect.enabled=_session&&!_disconnecting;[menu addItem:disconnect];
- NSMenuItem *open=[[NSMenuItem alloc] initWithTitle:L(@"Open Ath10k Connectivity…") action:@selector(showWindow:) keyEquivalent:@""];open.target=self;[menu addItem:open];
- NSMenuItem *launch=nil;
- if(@available(macOS 13.0,*)){launch=[[NSMenuItem alloc] initWithTitle:L(@"Launch at Login") action:@selector(toggleLaunchAtLogin:) keyEquivalent:@""];launch.target=self;launch.state=[SMAppService.mainAppService status]==SMAppServiceStatusEnabled?NSControlStateValueOn:NSControlStateValueOff;}
- else{launch=[[NSMenuItem alloc] initWithTitle:L(@"Launch at Login (macOS 13+)") action:nil keyEquivalent:@""];launch.enabled=NO;}
- [menu addItem:launch];
- [menu addItem:NSMenuItem.separatorItem];NSMenuItem *quit=[[NSMenuItem alloc] initWithTitle:L(@"Quit Ath10k Connectivity") action:@selector(terminate:) keyEquivalent:@""];quit.target=NSApp;[menu addItem:quit];
- for(NSMenuItem *item in menu.itemArray)if(item.submenu)item.submenu.minimumWidth=450.0;
- menu.minimumWidth=300.0;_statusMenu=menu;_statusItem.menu=menu;[self updateStatusIcon];
+ NSMenuItem *open=[[NSMenuItem alloc] initWithTitle:L(@"Wi-Fi Settings") action:@selector(showWindow:) keyEquivalent:@""];open.target=self;open.view=[[MenuTextRowView alloc] initWithTitle:L(@"Wi-Fi Settings") width:300];[menu addItem:open];
+ [menu addItem:NSMenuItem.separatorItem];
+ NSMenuItem *quit=[[NSMenuItem alloc] initWithTitle:L(@"Quit Ath10k Connectivity") action:@selector(terminate:) keyEquivalent:@""];quit.target=NSApp;[menu addItem:quit];
+ for(NSMenuItem *item in menu.itemArray)if(item.submenu)item.submenu.minimumWidth=300.0;
+ menu.minimumWidth=300.0;menu.delegate=self;_statusMenu=menu;_statusItem.menu=menu;[self updateStatusIcon];
 }
 -(void)connectSavedNetwork:(NSMenuItem *)sender {
- NSString *ssid=sender.representedObject;if(!ssid.length)return;NSInteger index=[self rowIndexForSSID:ssid];if(index==NSNotFound)return;
+ NSString *ssid=sender.representedObject;if(!ssid.length)return;
+ NSInteger index=[self rowIndexForSSID:ssid];if(index==NSNotFound)return;
  [self selectNetworkForSSID:ssid];const uint8_t *b=static_cast<const uint8_t *>(_rows[(NSUInteger)index].bytes);
  if(b[1]){NSString *password=[self savedPasswordForSSID:ssid];_password.stringValue=password?:@"";if(!password.length){[self showWindow:nil];[_window makeFirstResponder:_password];_statusHeading.stringValue=L(@"Password needed");_status.stringValue=L(@"Enter the password for this saved WPA2 network, then connect.");return;}}
  [self connect:nil];
@@ -387,13 +562,14 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  _supplicant.reset();AthSecurity::wipe(_pending,sizeof(_pending));[self clearRekeyState];_pendingLength=0;
  [self beginRecoveryWithHeading:L(@"Retrying Wi-Fi") message:L(@"Checking the driver state and restarting the adapter safely if needed…")];
 }
--(void)toggleLaunchAtLogin:(NSMenuItem *)sender {
+-(void)toggleLaunchAtLogin:(id)sender {
  (void)sender;
  if(@available(macOS 13.0,*)){
   NSError *error=nil;BOOL enabled=SMAppService.mainAppService.status==SMAppServiceStatusEnabled;
   BOOL ok=enabled?[SMAppService.mainAppService unregisterAndReturnError:&error]:[SMAppService.mainAppService registerAndReturnError:&error];
   if(!ok){_statusHeading.stringValue=L(@"Launch at Login unchanged");_status.stringValue=error.localizedDescription?:L(@"macOS could not update the login item.");}
   else{_statusHeading.stringValue=enabled?L(@"Launch at Login off"):L(@"Launch at Login on");_status.stringValue=enabled?L(@"Ath10k Connectivity will no longer open automatically when you sign in."):L(@"Ath10k Connectivity will start in the menu bar when you sign in. The window stays hidden.");}
+  _launchAtLogin.state=SMAppService.mainAppService.status==SMAppServiceStatusEnabled?NSControlStateValueOn:NSControlStateValueOff;
  }else{_statusHeading.stringValue=L(@"Not available");_status.stringValue=L(@"Automatic launch requires macOS 13 or later.");}
  [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
 }
@@ -436,12 +612,12 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  if(_remember.state!=NSControlStateValueOn||!_pendingSSID.length){_statusHeading.stringValue=L(@"Connected");_status.stringValue=L(@"The link is up. macOS is requesting network settings; keep this app open while you use the connection.");_passwordForSave=nil;_pendingSSID=nil;[self updateMenuProgress:_status.stringValue];return;}
  if(_secure&&!_passwordForSave.length){_statusHeading.stringValue=L(@"Connected");_status.stringValue=L(@"Connected, but automatic reconnect could not save a password. You can enter it next time.");_passwordForSave=nil;_pendingSSID=nil;[self updateMenuProgress:_status.stringValue];return;}
  if(_secure&&![self savePassword:_passwordForSave forSSID:_pendingSSID]){_statusHeading.stringValue=L(@"Connected");_status.stringValue=L(@"Connected, but Keychain could not save the password. You can enter it next time.");_passwordForSave=nil;_pendingSSID=nil;[self updateMenuProgress:_status.stringValue];return;}
- [self prioritizeSSID:_pendingSSID];_statusHeading.stringValue=L(@"Connected");_status.stringValue=L(@"Connected. This network is first in your saved-network reconnect order.");
+ [self prioritizeSSID:_pendingSSID];_statusHeading.stringValue=L(@"Connected");_status.stringValue=L(@"The link is up. macOS is requesting network settings; keep this app open while you use the connection.");
  [self rebuildStatusMenu];
  _passwordForSave=nil;_pendingSSID=nil;
 }
 -(void)applicationDidFinishLaunching:(NSNotification *)note {
- (void)note;_rows=[NSMutableArray array];
+ (void)note;_rows=[NSMutableArray array];_signalDbm=INT32_MIN;
  NSFont *titleFont=[NSFont boldSystemFontOfSize:22];
  NSFont *subtitleFont=[NSFont systemFontOfSize:11];
  NSFont *footFont=[NSFont systemFontOfSize:11];
@@ -451,6 +627,7 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  const CGFloat margin=kPanelMargin;
  const CGFloat networkHeight=210.0;
  const CGFloat statusHeight=100.0;
+ const CGFloat launchHeight=22.0;
  // All horizontal metrics derive from kPanelWidth; only vertical spacing below is fixed.
  const CGFloat contentWidth=kPanelWidth-2*margin;
  const CGFloat cardWidth=contentWidth;
@@ -463,15 +640,17 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  CGFloat titleHeight=TextHeight(titleText,titleFont,contentWidth);
  CGFloat subtitleHeight=TextHeight(subtitleText,subtitleFont,contentWidth-4.0);
  CGFloat footHeight=TextHeight(footText,footFont,contentWidth);
- CGFloat contentHeight=margin+footHeight+12.0+statusHeight+10.0+networkHeight+10.0+subtitleHeight+6.0+titleHeight+margin;
+ CGFloat contentHeight=margin+footHeight+10.0+launchHeight+10.0+statusHeight+10.0+networkHeight+10.0+subtitleHeight+6.0+titleHeight+margin;
  // Width is fixed; height follows the measured title/subtitle/footer layout.
  _window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,kPanelWidth,contentHeight) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
  [_window setReleasedWhenClosed:NO];
+ _window.delegate=self;
  [_window setContentMinSize:NSMakeSize(kPanelWidth,contentHeight)];[_window setContentMaxSize:NSMakeSize(kPanelWidth,contentHeight)];
- NSString *version=NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]?:@"";_window.title=[NSString stringWithFormat:L(@"Ath10k Connectivity %@ · Security Diagnostics"),version];[_window center];
+ NSString *version=NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]?:@"";_window.title=[NSString stringWithFormat:L(@"Wi-Fi Settings"),version];[_window center];
  NSView *v=_window.contentView;
  CGFloat footerY=margin;
- CGFloat statusY=footerY+footHeight+12.0;
+ CGFloat launchY=footerY+footHeight+10.0;
+ CGFloat statusY=launchY+launchHeight+10.0;
  CGFloat networkY=statusY+statusHeight+10.0;
  CGFloat subtitleY=networkY+networkHeight+10.0;
  CGFloat titleY=subtitleY+subtitleHeight+6.0;
@@ -481,28 +660,37 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  NSBox *networkCard=[[NSBox alloc] initWithFrame:NSMakeRect(margin,networkY,cardWidth,networkHeight)];
  networkCard.boxType=NSBoxCustom;networkCard.borderType=NSLineBorder;networkCard.borderWidth=1;networkCard.cornerRadius=10;
  networkCard.borderColor=NSColor.separatorColor;networkCard.fillColor=NSColor.controlBackgroundColor;[v addSubview:networkCard];
- NSTextField *networkHeading=[NSTextField labelWithString:L(@"Network")];networkHeading.font=[NSFont boldSystemFontOfSize:14];networkHeading.frame=NSMakeRect(innerX,networkY+176,innerWidth,20);[v addSubview:networkHeading];
+ NSTextField *networkHeading=[NSTextField labelWithString:L(@"Network")];networkHeading.font=[NSFont boldSystemFontOfSize:14];
+ [networkHeading sizeToFit];networkHeading.frame=NSMakeRect(innerX,networkY+176,networkHeading.frame.size.width,20);[v addSubview:networkHeading];
+ _networkScanSpinner=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(innerX+innerWidth-14,networkY+178,14,14)];
+ _networkScanSpinner.style=NSProgressIndicatorStyleSpinning;_networkScanSpinner.controlSize=NSControlSizeSmall;
+ _networkScanSpinner.usesThreadedAnimation=YES;_networkScanSpinner.displayedWhenStopped=NO;_networkScanSpinner.alphaValue=0.5;_networkScanSpinner.hidden=YES;[v addSubview:_networkScanSpinner];
  NSTextField *networkHint=[NSTextField labelWithString:L(@"Choose a nearby network, then enter its password if required.")];networkHint.font=[NSFont systemFontOfSize:10];networkHint.textColor=NSColor.secondaryLabelColor;networkHint.lineBreakMode=NSLineBreakByTruncatingTail;networkHint.maximumNumberOfLines=1;networkHint.frame=NSMakeRect(innerX,networkY+156,innerWidth,14);[v addSubview:networkHint];
- _networks=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(innerX,networkY+120,fieldWidth,30) pullsDown:NO];[_networks addItemWithTitle:L(@"Choose a network…")];_networks.menu.minimumWidth=_networks.frame.size.width;((NSPopUpButtonCell *)_networks.cell).altersStateOfSelectedItem=NO;_networks.target=self;_networks.action=@selector(networkSelectionChanged:);_networks.toolTip=L(@"Networks show their name, security type and channel.");[v addSubview:_networks];
- _refresh=[NSButton buttonWithTitle:L(@"Scan") target:self action:@selector(refresh:)];_refresh.frame=NSMakeRect(actionX,networkY+120,actionWidth,30);_refresh.toolTip=L(@"Scan again for nearby networks.");[v addSubview:_refresh];
+ _networks=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(innerX,networkY+120,fieldWidth,30) pullsDown:NO];[_networks addItemWithTitle:L(@"Choose a network…")];_networks.menu.minimumWidth=_networks.frame.size.width;((NSPopUpButtonCell *)_networks.cell).altersStateOfSelectedItem=NO;_networks.target=self;_networks.action=@selector(networkSelectionChanged:);[v addSubview:_networks];
+ _refresh=[NSButton buttonWithTitle:L(@"Scan") target:self action:@selector(refresh:)];_refresh.frame=NSMakeRect(actionX,networkY+120,actionWidth,30);[v addSubview:_refresh];
  NSTextField *passwordLabel=[NSTextField labelWithString:L(@"Password")];passwordLabel.font=[NSFont systemFontOfSize:10];passwordLabel.frame=NSMakeRect(innerX,networkY+92,innerWidth,14);[v addSubview:passwordLabel];
  _password=[[NSSecureTextField alloc] initWithFrame:NSMakeRect(innerX,networkY+60,fieldWidth,24)];_password.bezeled=YES;_password.bezelStyle=NSTextFieldRoundedBezel;_password.drawsBackground=YES;_password.font=[NSFont systemFontOfSize:13];_password.maximumNumberOfLines=1;_password.cell.wraps=NO;_password.cell.usesSingleLineMode=YES;_password.cell.scrollable=YES;_password.cell.lineBreakMode=NSLineBreakByClipping;_password.placeholderString=L(@"WPA2 password (8–63 bytes)");[v addSubview:_password];
  _connect=[NSButton buttonWithTitle:L(@"Connect") target:self action:@selector(connect:)];_connect.frame=NSMakeRect(actionX,networkY+57,actionWidth,30);[v addSubview:_connect];
  _remember=[NSButton checkboxWithTitle:L(@"Remember password in Keychain and reconnect automatically") target:self action:@selector(rememberChanged:)];_remember.font=[NSFont systemFontOfSize:10];_remember.frame=NSMakeRect(innerX,networkY+20,innerWidth,30);_remember.cell.lineBreakMode=NSLineBreakByTruncatingTail;
  _remember.state=[NSUserDefaults.standardUserDefaults boolForKey:@"Ath10kRememberAndReconnect"]?NSControlStateValueOn:NSControlStateValueOff;[v addSubview:_remember];
 
+ _launchAtLogin=[NSButton checkboxWithTitle:L(@"Launch at Login") target:self action:@selector(toggleLaunchAtLogin:)];
+ _launchAtLogin.font=[NSFont systemFontOfSize:11];_launchAtLogin.frame=NSMakeRect(margin,launchY,contentWidth,launchHeight);_launchAtLogin.cell.lineBreakMode=NSLineBreakByTruncatingTail;
+ if(@available(macOS 13.0,*))_launchAtLogin.state=[SMAppService.mainAppService status]==SMAppServiceStatusEnabled?NSControlStateValueOn:NSControlStateValueOff;
+ else{_launchAtLogin.title=L(@"Launch at Login (macOS 13+)");_launchAtLogin.enabled=NO;}
+ [v addSubview:_launchAtLogin];
  NSBox *statusCard=[[NSBox alloc] initWithFrame:NSMakeRect(margin,statusY,cardWidth,statusHeight)];
  statusCard.boxType=NSBoxCustom;statusCard.borderType=NSLineBorder;statusCard.borderWidth=1;statusCard.cornerRadius=10;
  statusCard.borderColor=NSColor.separatorColor;statusCard.fillColor=NSColor.controlBackgroundColor;[v addSubview:statusCard];
  _statusHeading=[NSTextField labelWithString:L(@"Status")];_statusHeading.font=[NSFont boldSystemFontOfSize:13];_statusHeading.lineBreakMode=NSLineBreakByTruncatingTail;_statusHeading.maximumNumberOfLines=1;_statusHeading.frame=NSMakeRect(innerX,statusY+76,innerWidth,18);[v addSubview:_statusHeading];
  _status=[NSTextField wrappingLabelWithString:L(@"Looking for the Ath10kMac driver…")];_status.font=[NSFont systemFontOfSize:11];_status.textColor=NSColor.secondaryLabelColor;_status.lineBreakMode=NSLineBreakByWordWrapping;_status.maximumNumberOfLines=2;_status.preferredMaxLayoutWidth=innerWidth;_status.frame=NSMakeRect(innerX,statusY+44,innerWidth,28);[v addSubview:_status];
- _copyNetworkDetails=[NSButton buttonWithTitle:L(@"Copy network details") target:self action:@selector(copySelectedNetworkDetails:)];_copyNetworkDetails.frame=NSMakeRect(innerX,statusY+10,statusButtonWidth,28);_copyNetworkDetails.cell.lineBreakMode=NSLineBreakByTruncatingTail;_copyNetworkDetails.enabled=NO;_copyNetworkDetails.toolTip=L(@"Copy the selected access point's advertised RSN information. This does not include its password.");[v addSubview:_copyNetworkDetails];
+ _copyNetworkDetails=[NSButton buttonWithTitle:L(@"Copy network details") target:self action:@selector(copySelectedNetworkDetails:)];_copyNetworkDetails.frame=NSMakeRect(innerX,statusY+10,statusButtonWidth,28);_copyNetworkDetails.cell.lineBreakMode=NSLineBreakByTruncatingTail;_copyNetworkDetails.enabled=NO;[v addSubview:_copyNetworkDetails];
  _disconnect=[NSButton buttonWithTitle:L(@"Disconnect") target:self action:@selector(disconnect:)];_disconnect.frame=NSMakeRect(innerX+statusButtonWidth+kControlGap,statusY+10,statusButtonWidth,28);_disconnect.cell.lineBreakMode=NSLineBreakByTruncatingTail;_disconnect.enabled=NO;[v addSubview:_disconnect];
  NSTextField *foot=[NSTextField wrappingLabelWithString:footText];foot.font=footFont;foot.textColor=NSColor.tertiaryLabelColor;foot.lineBreakMode=NSLineBreakByWordWrapping;foot.maximumNumberOfLines=8;foot.preferredMaxLayoutWidth=contentWidth;foot.frame=NSMakeRect(margin,footerY,contentWidth,footHeight);[v addSubview:foot];
  _statusItem=[[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
- NSImage *wifiIcon=[NSImage imageWithSystemSymbolName:@"wifi" accessibilityDescription:L(@"Ath10k Wi-Fi")];
+ NSImage *wifiIcon=[NSImage imageWithSystemSymbolName:@"wifi" accessibilityDescription:nil];
  if(wifiIcon){[wifiIcon setTemplate:YES];_statusItem.button.image=wifiIcon;}else _statusItem.button.title=L(@"Wi-Fi");
- _statusItem.button.toolTip=L(@"Ath10k Wi-Fi");[self rebuildStatusMenu];
+ [self rebuildStatusMenu];
  [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self selector:@selector(workspaceDidWake:) name:NSWorkspaceDidWakeNotification object:nil];
  kern_return_t r=[self openDriver];
  if(r==kIOReturnNotFound){_statusHeading.stringValue=L(@"Driver not found");_status.stringValue=L(@"Ath10kMac was not found. Check that the driver is loaded, then reopen this app.");_connect.enabled=NO;_refresh.enabled=NO;[self updateMenuProgress:_status.stringValue];return;}
@@ -528,36 +716,130 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
 }
 -(void)refresh:(id)sender {
- (void)sender;if(!_driver||_session)return;
+ (void)sender;if(!_driver)return;
  if(_scanInProgress)return;
  AthControl::Response st{};if([self call:AthControl::Status request:nullptr response:&st])return;
  if(!(st.flags&2)){_waitingForInitialScan=YES;_scanStartedAt=NSProcessInfo.processInfo.systemUptime;_refresh.enabled=NO;_refresh.title=L(@"Waiting…");_statusHeading.stringValue=L(@"Preparing scan");_status.stringValue=L(@"Waiting for the driver's first scan to finish…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];return;}
  AthControl::Request scan{};
+ [self fillScanCountry:scan];
  kern_return_t result=[self call:AthControl::Scan request:&scan response:nullptr];
  if(result){_statusHeading.stringValue=L(@"Scan could not start");_status.stringValue=[NSString stringWithFormat:L(@"The driver could not start a scan (0x%x). Wait a moment and try again."),result];[self updateMenuProgress:_status.stringValue];return;}
- _scanInProgress=YES;_scanStartedAt=NSProcessInfo.processInfo.systemUptime;
+ _scanInProgress=YES;_scanStartedAt=NSProcessInfo.processInfo.systemUptime;_lastPanelScanAt=_scanStartedAt;
  [_rows removeAllObjects];[_networks removeAllItems];[_networks addItemWithTitle:L(@"Choose a network…")];_password.stringValue=@"";_copyNetworkDetails.enabled=NO;
- _refresh.enabled=NO;_refresh.title=L(@"Scanning…");_statusHeading.stringValue=L(@"Scanning");_status.stringValue=L(@"Looking for nearby networks. This can take up to a minute.");
- [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
+ _refresh.title=L(@"Scan");
+ [self updateScanSpinner];[self rebuildStatusMenu];
+}
+-(void)autoScanForPanel {
+ if(!_driver||_scanInProgress||_panelScanRetryAt||_waitingForDriver||_waitingForInitialScan||_wakeRecoveryPending||_disconnecting)return;
+ NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+ if(_lastPanelScanAt&&now-_lastPanelScanAt<2.0)return;
+ AthControl::Response status{};
+ if([self call:AthControl::Status request:nullptr response:&status]||!(status.flags&2))return;
+ AthControl::Request scan{};
+ [self fillScanCountry:scan];
+ scan.index=(_session&&_menuShowsConnected&&!_disconnecting)?2:0;
+ kern_return_t result=[self call:AthControl::Scan request:&scan response:nullptr];
+ if(result==kIOReturnBusy&&_panelScanRetries<5){
+  ++_panelScanRetries;_panelScanRetryAt=now+0.75;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,750*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+   if(!_panelScanRetryAt)return;
+   _panelScanRetryAt=0;[self autoScanForPanel];
+  });
+  return;
+ }
+ _panelScanRetryAt=0;_panelScanRetries=0;
+ if(result)return;
+ _lastPanelScanAt=now;_scanInProgress=YES;_scanStartedAt=now;
+ _refresh.title=L(@"Scan");
+ [self updateScanSpinner];[self updateStatusIcon];[self rebuildStatusMenu];
+}
+-(void)fillScanCountry:(AthControl::Request &)request {
+ NSString *country=[[NSLocale currentLocale] objectForKey:NSLocaleCountryCode];
+ if(country.length!=2)country=@"00";
+ country=[country uppercaseString];
+ unichar c0=[country characterAtIndex:0],c1=[country characterAtIndex:1];
+ if(c0>127||c1>127)country=@"00";
+ request.length=2;
+ request.data[0]=static_cast<uint8_t>([country characterAtIndex:0]);
+ request.data[1]=static_cast<uint8_t>([country characterAtIndex:1]);
+}
+-(NSAttributedString *)networkTitleForSSID:(NSString *)ssid needsPassword:(BOOL)needsPassword width:(CGFloat)width {
+ NSFont *font=[NSFont menuFontOfSize:0];
+ NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
+ style.tabStops=@[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:width options:@{}]];
+ NSDictionary *attributes=@{NSFontAttributeName:font,NSParagraphStyleAttributeName:style};
+ NSMutableAttributedString *title=[[NSMutableAttributedString alloc] initWithString:ssid attributes:attributes];
+ if(needsPassword){
+  NSImage *image=[NSImage imageWithSystemSymbolName:@"lock.fill" accessibilityDescription:nil];
+  NSImageSymbolConfiguration *configuration=[NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightMedium scale:NSImageSymbolScaleMedium];
+  if(configuration)image=[image imageWithSymbolConfiguration:configuration];
+  if(image){
+   NSTextAttachment *attachment=[NSTextAttachment new];
+   attachment.image=image;
+   attachment.bounds=NSMakeRect(0,-2,14,14);
+   [title appendAttributedString:[[NSAttributedString alloc] initWithString:@"\t" attributes:attributes]];
+   [title appendAttributedString:[NSAttributedString attributedStringWithAttachment:attachment]];
+  }
+ }
+ return title;
+}
+-(BOOL)networkData:(NSData *)candidate isBetterThan:(NSData *)current {
+ if(!candidate.length||!current.length)return candidate.length>current.length;
+ const uint8_t *a=static_cast<const uint8_t *>(candidate.bytes),*b=static_cast<const uint8_t *>(current.bytes);
+ BOOL aSecure=!a[1]||a[41],bSecure=!b[1]||b[41];
+ BOOL aNonDFS=!(a[40]>=52&&a[40]<=144),bNonDFS=!(b[40]>=52&&b[40]<=144);
+ BOOL aUsable=aSecure&&aNonDFS,bUsable=bSecure&&bNonDFS;
+ if(aUsable!=bUsable)return aUsable;
+ if(aSecure!=bSecure)return aSecure;
+ if(aNonDFS!=bNonDFS)return aNonDFS;
+ uint32_t aSnr=candidate.length>=8?readLE32(a+candidate.length-8):0;
+ uint32_t bSnr=current.length>=8?readLE32(b+current.length-8):0;
+ return aSnr>bSnr;
 }
 -(void)loadNetworks {
  AthControl::Response st{};if([self call:AthControl::Status request:nullptr response:&st])return;
  if(!(st.flags&2)){_status.stringValue=L(@"The scan did not complete. Try Refresh List again.");return;}
- [_rows removeAllObjects];[_networks removeAllItems];[_networks addItemWithTitle:L(@"Choose a network…")];_copyNetworkDetails.enabled=NO;
+ // The driver keeps one entry per BSSID; collapse equal SSIDs to one menu row,
+ // preferring a BSS this preview can actually connect to and then the strongest signal.
+ NSMutableDictionary<NSData *,NSData *> *best=[NSMutableDictionary dictionary];
+ NSMutableArray<NSData *> *order=[NSMutableArray array];
  for(uint32_t i=0;i<st.count;++i){AthControl::Request q{};AthControl::Response r{};q.index=i;
   if([self call:AthControl::BSS request:&q response:&r]||r.length<44)continue;
-  NSData *data=[NSData dataWithBytes:r.data length:r.length];[_rows addObject:data];
-  NSString *ssid=[[NSString alloc] initWithBytes:r.data+8 length:r.data[0] encoding:NSUTF8StringEncoding];
-  if(!ssid.length)ssid=L(@"Hidden or binary SSID");
-  NSString *security=[self securityForRow:r.data length:r.length];
-  NSString *networkTitle=[NSString stringWithFormat:L(@"%@  ·  %@  ·  Ch %u"),ssid,security,r.data[40]];
-  CGFloat networkTextWidth=MAX(120.0,_networks.frame.size.width-40.0);
-  [_networks addItemWithTitle:TruncateMenuTextToWidth(networkTitle,networkTextWidth)];_networks.itemArray.lastObject.toolTip=networkTitle;
-  _networks.itemArray.lastObject.representedObject=data;
+  if(r.length>=4 && (readLE32(r.data+r.length-4)&2u))continue;
+  NSData *ssidKey=[NSData dataWithBytes:r.data+8 length:r.data[0]];
+  NSData *data=[NSData dataWithBytes:r.data length:r.length];
+  NSData *existing=best[ssidKey];
+  if(existing){
+   if([self networkData:data isBetterThan:existing])best[ssidKey]=data;
+  }else{
+   best[ssidKey]=data;[order addObject:ssidKey];
+  }
  }
+ NSData *previousSelection=_networks.selectedItem.representedObject;
+ NSString *previousSSID=[previousSelection isKindOfClass:NSData.class]?[self ssidForRow:(const uint8_t *)previousSelection.bytes]:nil;
+ [_rows removeAllObjects];[_networks removeAllItems];[_networks addItemWithTitle:L(@"Choose a network…")];_copyNetworkDetails.enabled=NO;
+ for(NSData *ssidKey in order){NSData *data=best[ssidKey];[_rows addObject:data];
+  const uint8_t *b=static_cast<const uint8_t *>(data.bytes);
+  NSString *ssid=[[NSString alloc] initWithBytes:b+8 length:b[0] encoding:NSUTF8StringEncoding];
+  if(!ssid.length)ssid=L(@"Hidden or binary SSID");
+  NSString *displaySSID=TruncateMenuTextToWidth(ssid,MAX(120.0,_networks.frame.size.width-80.0));
+  [_networks addItemWithTitle:displaySSID];NSMenuItem *item=_networks.itemArray.lastObject;
+  item.representedObject=data;
+  item.attributedTitle=[self networkTitleForSSID:displaySSID needsPassword:b[1] width:MAX(220.0,_networks.frame.size.width-20.0)];
+ }
+ // Keep the previous selection across refreshes; otherwise fall back to the connected network.
+ if(previousSSID.length)[self selectNetworkForSSID:previousSSID];
+ if(![_networks.selectedItem.representedObject isKindOfClass:NSData.class] && _connectedSSID.length)[self selectNetworkForSSID:_connectedSSID];
  _refresh.enabled=YES;_refresh.title=L(@"Scan again");
- _statusHeading.stringValue=st.count?L(@"Ready to connect"):L(@"No networks found");
- _status.stringValue=st.count?L(@"Select a network and enter its password if needed. Passwords are stored in Keychain only when automatic reconnect is enabled."):L(@"The scan finished without finding networks. Try scanning again.");
+ const BOOL connectedNow=_session&&_menuShowsConnected&&!_disconnecting;
+ if(connectedNow){
+  _statusHeading.stringValue=[NSString stringWithFormat:L(@"Connected to %@"),_connectedSSID?:L(@"Wi-Fi")];
+ }else{
+  _statusHeading.stringValue=_rows.count?L(@"Ready to connect"):L(@"No networks found");
+  _status.stringValue=_rows.count?@"":L(@"The scan finished without finding networks. Try scanning again.");
+ }
+ [self updateScanSpinner];
+ [self updateMenuProgress:_status.stringValue];
  [self rebuildStatusMenu];
  if(!_autoConnectAttempted&&_remember.state==NSControlStateValueOn){
   NSArray<NSString *> *profiles=[self savedNetworks];BOOL nearby=NO;
@@ -574,17 +856,28 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
 }
 -(void)connect:(id)sender {
  (void)sender;
- if(_session){
-  AthControl::Response current{};
-  kern_return_t result=[self call:AthControl::Status request:nullptr response:&current];
-  if(result || current.stage!=0 || (current.flags&64))return;
-  _session=NO;_secure=NO;_keysSubmitted=NO;_m4Sent=NO;_authorized=NO;_menuShowsConnected=NO;_connectedSSID=nil;
- }
  NSData *selectedData=_networks.selectedItem.representedObject;
  if(![selectedData isKindOfClass:NSData.class]||[_rows indexOfObjectIdenticalTo:selectedData]==NSNotFound)return;
  const uint8_t *b=(const uint8_t *)selectedData.bytes;
  uint8_t channel=b[40];if(channel>=52 && channel<=144){_statusHeading.stringValue=L(@"Channel not supported");_status.stringValue=L(@"This preview cannot connect on DFS channels. Use channels 1–13, 36–48, or 149–165.");return;}
  if(b[1]&&!b[41]){_statusHeading.stringValue=L(@"Security not supported");_status.stringValue=L(@"This driver needs WPA2-Personal with AES/CCMP pairwise. TKIP is supported only for the group key; WPA3, required PMF, TKIP-only pairwise, and enterprise networks are unsupported.");return;}
+ if(b[1]){NSData *password=[_password.stringValue dataUsingEncoding:NSUTF8StringEncoding];if(password.length<8||password.length>63){_status.stringValue=L(@"WPA2 passwords must be 8 to 63 bytes long.");return;}}
+ if(_session||_disconnecting){
+  NSString *ssid=[self ssidForRow:b];if(!ssid.length)return;
+  _pendingSwitchSSID=[ssid copy];_pendingSwitchPassword=[_password.stringValue copy];
+  if(!_disconnecting){
+   [self disconnect:nil];
+   if(!_disconnecting){_pendingSwitchSSID=nil;_pendingSwitchPassword=nil;return;}
+   _statusHeading.stringValue=L(@"Disconnecting…");
+   _status.stringValue=[NSString stringWithFormat:L(@"Disconnecting from %@ before connecting to %@…"),_connectedSSID?:L(@"the current network"),ssid];
+   [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
+  }else{
+   _statusHeading.stringValue=L(@"Disconnecting…");
+   _status.stringValue=[NSString stringWithFormat:L(@"Connecting to %@"),ssid];
+   [self updateMenuProgress:_status.stringValue];
+  }
+  return;
+ }
  AthControl::Response status{};if([self call:AthControl::Status request:nullptr response:&status])return;
  if(!(status.flags&1)){NSString *reason=ErrorText(status.error);[self fail:[NSString stringWithFormat:L(@"The driver stopped: %@. Reload it or restart before connecting."),reason.length?reason:L(@"Unknown error")]];return;}
  if(!(status.flags&2)){_statusHeading.stringValue=L(@"Still preparing");_status.stringValue=L(@"The initial scan is not complete yet. Wait, then scan again.");return;}
@@ -614,7 +907,7 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
   return;
  }
  _failed=NO;_keysSubmitted=NO;_m4Sent=NO;_authorized=NO;_pendingLength=0;[self clearRekeyState];
- _session=YES;_connectedSSID=_pendingSSID;[self selectNetworkForSSID:_connectedSSID];_connect.enabled=NO;_networks.enabled=NO;_password.enabled=NO;_remember.enabled=NO;_refresh.enabled=NO;_statusHeading.stringValue=L(@"Connecting");_status.stringValue=L(@"Associating with the selected network…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
+ _session=YES;_connectedSSID=_pendingSSID;[self selectNetworkForSSID:_connectedSSID];_statusHeading.stringValue=L(@"Connecting");_status.stringValue=L(@"Associating with the selected network…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
 }
 -(void)disconnect:(id)sender {
  (void)sender;if(!_session || _disconnecting)return;
@@ -626,8 +919,12 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
 }
 -(void)tick:(NSTimer *)timer {
- (void)timer;if(_wakeRecoveryPending){[self recoverAfterWake];[self updateStatusIcon];return;}
- if(!_driver||_failed){[self updateStatusIcon];return;}
+ (void)timer;
+ BOOL animating=!_failed&&(_waitingForDriver||_waitingForInitialScan||_scanInProgress||(_session&&!_disconnecting&&!_menuShowsConnected));
+ if(animating){++_statusIconCycle;[self updateStatusIcon];}
+ if(_wakeRecoveryPending){[self recoverAfterWake];[self updateStatusIcon];return;}
+ if(!_driver||_failed){[self updateScanSpinner];[self updateStatusIcon];return;}
+ [self updateScanSpinner];
  AthControl::Response status{};kern_return_t statusResult=[self call:AthControl::Status request:nullptr response:&status];
  if(_waitingForDriver){
   if(statusResult==kIOReturnNotReady){
@@ -655,10 +952,25 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
  if(_disconnecting){
   if(status.flags&64)return;
   if(status.stage!=0){[self fail:L(@"Disconnect ended in an unexpected state. Check the diagnostics.")];return;}
+  NSString *switchSSID=_pendingSwitchSSID;NSString *switchPassword=_pendingSwitchPassword;
+  _pendingSwitchSSID=nil;_pendingSwitchPassword=nil;
   _session=NO;_disconnecting=NO;_secure=NO;_keysSubmitted=NO;_m4Sent=NO;_authorized=NO;
   _connect.enabled=YES;_networks.enabled=YES;_password.enabled=YES;_remember.enabled=YES;_refresh.enabled=YES;_pendingSSID=nil;_passwordForSave=nil;_connectedSSID=nil;_menuShowsConnected=NO;
   _statusHeading.stringValue=L(@"Disconnected");_status.stringValue=L(@"Select a network and connect again. You do not need to reload the driver.");
-  [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
+  [self updateMenuProgress:_status.stringValue];
+  if(switchSSID.length){
+   if([self rowIndexForSSID:switchSSID]!=NSNotFound){
+    [self selectNetworkForSSID:switchSSID];_password.stringValue=switchPassword?:@"";
+    _statusHeading.stringValue=L(@"Connecting");_status.stringValue=[NSString stringWithFormat:L(@"Connecting to %@"),switchSSID];
+    [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
+    [self connect:nil];
+    return;
+   }
+   _statusHeading.stringValue=L(@"No networks found");_status.stringValue=L(@"The selected network is no longer in range. Scan again.");
+   [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
+   return;
+  }
+  [self rebuildStatusMenu];
   return;
  }
  if(!_session){[self updateMenuProgress:_status.stringValue];return;}
@@ -737,7 +1049,20 @@ static uint32_t readLE32(const uint8_t *p){return uint32_t(p[0])|(uint32_t(p[1])
    kern_return_t r=[self call:AthControl::Authorize request:nullptr response:nullptr];if(!r)_authorized=YES;
   }
  }
- BOOL nowConnected=(status.flags&4)!=0;if(nowConnected!=_menuShowsConnected){_menuShowsConnected=nowConnected;[self rebuildStatusMenu];}
+ BOOL nowConnected=(status.flags&4)!=0;
+ if(nowConnected!=_menuShowsConnected){
+  _menuShowsConnected=nowConnected;
+  if(nowConnected){_signalDbm=INT32_MIN;_lastSignalQueryAt=0;}
+  [self rebuildStatusMenu];
+ }
+ if(nowConnected&&!_disconnecting){
+  NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+  if(now-_lastSignalQueryAt>=2.0){
+   AthControl::Response info{};
+   if(![self call:AthControl::Info request:nullptr response:&info])_signalDbm=(int32_t)readLE32(info.data+12);
+   _lastSignalQueryAt=now;
+  }
+ }
  if(status.flags&4){[self saveSuccessfulConnection];if(!_didSaveCredentials){_statusHeading.stringValue=L(@"Connected");_status.stringValue=L(@"The link is up. macOS is requesting network settings; keep this app open while you use the connection.");}}
  else {_statusHeading.stringValue=status.flags&32?L(@"Waiting for router"):L(@"Connection progress");_status.stringValue=[self connectionProgressForStatus:status];}
  [self updateMenuProgress:_status.stringValue];

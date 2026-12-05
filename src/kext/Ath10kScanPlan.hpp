@@ -77,6 +77,21 @@ inline bool regulatoryScanChannelForMode(const RegulatoryPolicy *p,UInt32 c,bool
     if(fast)return p?regulatoryScanChannelFast(*p,c):channelCanConnect(c);
     return !p || regulatoryScanChannel(*p,c);
 }
+// 0 = both bands, 2 = 2.4 GHz, 5 = 5 GHz. Connected auto-scan uses this
+// filter so it stays off DFS and spends only a short time away from the AP.
+inline UInt32 wmiScanBandForChannel(UInt32 c){return c<=14?2u:5u;}
+inline bool wmiScanChannelInBand(UInt32 c,UInt32 band){
+    return !band || wmiScanBandForChannel(c)==band;
+}
+inline bool regulatoryScanChannelForModeBand(const RegulatoryPolicy *p,UInt32 c,bool fast,UInt32 band){
+    return wmiScanChannelInBand(c,band) && regulatoryScanChannelForMode(p,c,fast);
+}
+inline UInt32 regulatoryScanCountForModeBand(const RegulatoryPolicy *p,bool fast,UInt32 band){
+    UInt32 count=0;
+    for(const auto &c:kWMIScanPlan)
+        if(regulatoryScanChannelForModeBand(p,c.channel,fast,band))++count;
+    return count;
+}
 inline UInt32 regulatoryScanCountForMode(const RegulatoryPolicy *p,bool fast){
     UInt32 count=0;
     for(const auto &c:kWMIScanPlan)if(regulatoryScanChannelForMode(p,c.channel,fast))++count;

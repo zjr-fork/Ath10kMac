@@ -37,8 +37,12 @@ public:
 static void extensionTests(){
  using namespace AthControl;Ath10kPCIDevice d;IOUserClient a,b;Request r{};Response o{};
  auto call=[&](Operation op,IOUserClient *who=nullptr){r.operation=op;return d.controlAction(&d,who?who:&a,&r,&o,nullptr);};
- r.index=1;assert(call(Scan)==0 && !d._wmiScan.cancelRequested);r.index=0;
+ r.index=2;assert(call(Scan)==kIOReturnNotReady);r.index=1;
+ assert(call(Scan)==0 && !d._wmiScan.cancelRequested);r.index=0;
+ r.length=2;r.data[0]='c';r.data[1]='n';
  assert(call(Scan)==0 && d._wmiScan.generation==1 && d._wmiScan.id==0xa037);
+ assert(d._wmiScan.scanCountryValid && d._wmiScan.scanCountry[0]=='C' && d._wmiScan.scanCountry[1]=='N');
+ d._wmiScan.completed=false;r.length=0;
  assert(call(Scan)==kIOReturnBusy);d._wmiScan.attempted=true;
  assert(call(Status)==0 && (o.flags&256));r.index=1;
  assert(call(Scan)==0 && d._wmiScan.cancelRequested);r.index=0;
@@ -47,6 +51,13 @@ static void extensionTests(){
  assert(call(Scan,&b)==kIOReturnNotPermitted);
  s.txOwned=true;assert(call(Scan)==kIOReturnBusy);s.txOwned=false;
  assert(call(Scan)==0 && d._wmiScan.generation==2 && s.portAuthorized);
+ d._wmiScan.completed=true;
+ memset(s.bssid,0x22,6);d._wmiBSS={};d._wmiBSS.count=1;
+ memcpy(d._wmiBSS.entries[0].bssid,s.bssid,6);d._wmiBSS.entries[0].ssid[0]='K';d._wmiBSS.entries[0].ssidLength=1;
+ s.operatingChannel=36;r.index=2;r.length=2;r.data[0]='U';r.data[1]='S';
+ assert(call(Scan)==0 && d._wmiScan.generation==3 && d._wmiScan.connectedQuick && d._wmiScan.connectedBand==0);
+ assert(d._wmiScan.scanCountryValid && d._wmiScan.scanCountry[0]=='U' && d._wmiScan.scanCountry[1]=='S');
+ assert(d._wmiBSS.count==1 && d._wmiBSS.entries[0].ssidLength==1 && d._wmiBSS.entries[0].ssid[0]=='K');
  d._wmiScan.completed=true;
  r.index=1;assert(call(SecurityHold)==0 && s.eapolPause);
  r.index=0;assert(call(SecurityHold)==0 && !s.eapolPause && s.txWakePending);
@@ -74,7 +85,10 @@ int main(){
  Ath10kPCIDevice d;IOUserClient a,b;Request r{};Response o{};
  auto call=[&](Operation op,IOUserClient *who=nullptr){if(!who)who=&a;r.operation=op;return d.controlAction(&d,who,&r,&o,nullptr);};
  r.version=2;assert(call(Status)==kIOReturnBadArgument);r.version=version;
- assert(call(Status)==0 && o.version==version && o.flags==(131|512));
+ assert(call(Status)==0 && o.version==version && o.flags==(131|512|1024|2048));
+ r.index=0;assert(call(WiFiEnabled)==0 && !d._networkEnabled);
+ r.index=1;assert(call(WiFiEnabled)==0 && d._networkEnabled);
+ r.index=2;assert(call(WiFiEnabled)==kIOReturnBadArgument);r.index=0;
  assert(call(BSS)==kIOReturnNotFound);
  auto &ap=d._wmiBSS.entries[0];d._wmiBSS.count=1;ap.bssid[0]=2;ap.bssid[5]=7;ap.ssid[0]='T';ap.ssidLength=1;
  ap.capabilities=1;ap.beaconInterval=100;ap.rxChannel=1;ap.rates[0]=0x82;ap.rateCount=1;

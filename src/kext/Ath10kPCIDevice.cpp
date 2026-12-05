@@ -1010,6 +1010,17 @@ const char *Ath10kPCIDevice::serviceRuntime()
     // The full diagnostic sweep synchronizes 1023 mappings. Keep it off
     // sustained traffic; completion/DONE/refill validation still runs per MPDU.
     if(maintenance){
+        if(!_wmiLive.nextHealthLogMs)_wmiLive.nextHealthLogMs=tickMs+30000;
+        if(tickMs>=_wmiLive.nextHealthLogMs){
+            _wmiLive.nextHealthLogMs=tickMs+30000;
+            ATH10K_LOG_INFO("health","stage=%s error=%s sec=%u ch=%u width=%u peers=%u tx=%u rx=%u txerr=%u rxdrop=%u wmi-rx=%u rej=%u credits=%u pending=%u beacon-miss=%u last-cmd=0x%x scan=%s",
+                Ath10k::linkStageName(_connection.stage),_connection.error,_connection.securityPhase,
+                _connection.operatingChannel,_connection.width,_connection.peerCount,_connection.txPackets,
+                _connection.rxPackets,_connection.txErrors,_connection.rxDropped,_wmiLive.rxCount,
+                _wmiLive.rejected,_wmi.credits.outstanding,_connection.dataPending,
+                _connection.beaconMisses,_connection.diagnostics.lastCommand,
+                _wmiScan.completed?"done":(_wmiScan.failed?"failed":"active"));
+        }
         const bool idle=_lastMaintenanceRxPackets==_connection.rxPackets && _lastMaintenanceTxPackets==_connection.txPackets;
         if(!error && idle)error=sampleHTTRxPool();
         _lastMaintenanceRxPackets=_connection.rxPackets;_lastMaintenanceTxPackets=_connection.txPackets;
@@ -1143,6 +1154,11 @@ void Ath10kPCIDevice::systemWillShutdown(IOOptionBits specifier)
 
 void Ath10kPCIDevice::publishWMIRuntimeProperties()
 {
+    Ath10k::RegulatoryPolicy scanPolicy=_regulatory;
+    if(_wmiScan.scanCountryValid){
+        const auto *requested=Ath10k::regulatoryCountry(_wmiScan.scanCountry);
+        if(requested)scanPolicy.country=requested;
+    }
     setProperty("Ath10kWMIUnknownEvents",_wmiEvents.unknownCount,32);
     setProperty("Ath10kWMILastUnknownEvent",_wmiEvents.unknownId,32);
     setProperty("Ath10kWMITemperatureEvents",_wmiEvents.temperatureCount,32);
@@ -1197,7 +1213,7 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kRegulatoryCommandComplete",_wmiRadio[2].completed);
     setProperty("Ath10kPower2GCommandComplete",_wmiRadio[3].completed);
     setProperty("Ath10kPower5GCommandComplete",_wmiRadio[4].completed);
-    setProperty("Ath10kRegulatoryScanCount",(UInt64)Ath10k::regulatoryScanCount(&_regulatory),32);
+    setProperty("Ath10kRegulatoryScanCount",(UInt64)Ath10k::regulatoryScanCount(&scanPolicy),32);
     setProperty("Ath10kWMIRadioTXStatus",_wmiRadio[0].status);
     setProperty("Ath10kWMIRadioRXStatus",_wmiRadio[1].status);
     setProperty("Ath10kWMIRadioTransportSucceeded",_wmiRadio[0].completed && _wmiRadio[1].completed);
@@ -1238,9 +1254,15 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kWMIScanAllChannelsObserved",_wmiScan.visitedMask==((1ULL<<Ath10k::kWMIScanChannelCount)-1));
     setProperty("Ath10kWMIScanDwellMs",Ath10k::kWMIScanDwellMs,32);
     setProperty("Ath10kWMIScanFastDwellMs",Ath10k::kWMIScanFastDwellMs,32);
-    setProperty("Ath10kWMIScanFastChannelCount",Ath10k::regulatoryScanCountForMode(&_regulatory,true),32);
-    setProperty("Ath10kWMIScanMode",_wmiScan.generation==0?"initial-fast":"manual-full");
-    setProperty("Ath10kWMIScanActiveDwellMs",_wmiScan.generation==0?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs,32);
+    setProperty("Ath10kWMIScanFastChannelCount",Ath10k::regulatoryScanCountForMode(&scanPolicy,true),32);
+    setProperty("Ath10kWMIScanCountry",_wmiScan.scanCountryValid?_wmiScan.scanCountry:"00");
+    setProperty("Ath10kWMIScanChannelCount",Ath10k::regulatoryScanCount(&scanPolicy),32);
+    setProperty("Ath10kWMIScanMode",_wmiScan.connectedQuick?"connected-fast":(_wmiScan.generation==0?"initial-fast":"manual-full"));
+    setProperty("Ath10kWMIScanPassive",_wmiScan.connectedQuick?false:true);
+    setProperty("Ath10kWMIScanActiveDwellMs",_wmiScan.connectedQuick?50u:(_connection.stage==Ath10k::LinkStage::Connected?100u:(_wmiScan.generation==0?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),32);
+    setProperty("Ath10kWMIScanQuickChannelCount",_wmiScan.connectedQuick?
+        Ath10k::regulatoryScanCountForModeBand(&scanPolicy,true,_wmiScan.connectedBand):0,32);
+    setProperty("Ath10kWMIScanBand",_wmiScan.connectedQuick?"2.4GHz+5GHz":"both");
     setProperty("Ath10kWMIScanHostTimeoutMs",Ath10k::kWMIScanHostMs,32);
     setProperty("Ath10kWMIScanPowerHalfDbm",Ath10k::kWMIScanPowerHalfDbm,32);
     setProperty("Ath10kWMIScanPowerSource","regdb-country-board-fw-bounds-and-host-ceiling");
@@ -1294,6 +1316,7 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kBSSRxErrors",_wmiBSS.rxErrors,32);
     setProperty("Ath10kBSSIgnored",_wmiBSS.ignored,32);
     setProperty("Ath10kBSSOverflow",_wmiBSS.overflow,32);
+    setProperty("Ath10kBSSHiddenDropped",_wmiBSS.hiddenDropped,32);
     setProperty("Ath10kBSSBeacons",_wmiBSS.beacons,32);
     setProperty("Ath10kBSSProbeResponses",_wmiBSS.probeResponses,32);
     setProperty("Ath10kBSSLastStatus",_wmiBSS.lastStatus,32);
@@ -2613,6 +2636,15 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
 {
     auto &state=_wmiScan;
     const bool fast=state.generation==0;
+    const bool quick=state.connectedQuick;
+    const bool fastFilter=fast||quick;
+    const bool activeProbe=quick;
+    const UInt32 band=quick?state.connectedBand:0;
+    Ath10k::RegulatoryPolicy scanPolicy=_regulatory;
+    if(state.scanCountryValid){
+        const auto *requested=Ath10k::regulatoryCountry(state.scanCountry);
+        if(requested)scanPolicy.country=requested;
+    }
     if (state.completed) return nullptr;
     if (!state.attempted && (_connection.stats.step || _connection.maintenance.step || _connection.radio.step || _connection.radio.appliedPS))return nullptr;
     if (!state.attempted) {
@@ -2630,7 +2662,7 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
             (!state.generation && snap.srcWriteIndex!=_wmiScanChannels.txNext) || !_ceSrcRings[3].syncFromDevice()) return state.status;
         state.status="scan-build";
         if (!Ath10k::buildWMIScan(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress()),
-            static_cast<UInt32>(_wmiTxBuffer.length()),_htcWMIControl.endpoint,state.id,_connection.stage==Ath10k::LinkStage::Connected,&_regulatory,fast)) return state.status;
+            static_cast<UInt32>(_wmiTxBuffer.length()),_htcWMIControl.endpoint,state.id,_connection.stage==Ath10k::LinkStage::Connected,&scanPolicy,fastFilter,band,activeProbe)) return state.status;
         const UInt32 frameBytes=8+Ath10k::htcReadLE16(static_cast<const UInt8 *>(_wmiTxBuffer.virtualAddress())+2);
         state.txSlot=snap.srcWriteIndex;state.txNext=Ath10k::ceRingNext(state.txSlot,entries);
         auto *ring=static_cast<Ath10k::CEDescriptor32 *>(_ceSrcRings[3].virtualAddress());
@@ -2648,9 +2680,11 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
         if (!_regs.write32(doorbell,state.txNext) || !_regs.read32(doorbell,back) || back!=state.txNext)
             return state.status;
         state.submitted=true;state.status="waiting-for-scan-events";
-        IOLog("Ath10kMac: WMI START_SCAN SUBMITTED id=0x%x request=0xa001 vdev=0 mode=%s channels=%u dwell=%u passive=yes sequence=9 bytes=%u credits=%u outstanding=%u\n",
-              state.id,fast?"initial-fast":"manual-full",Ath10k::regulatoryScanCountForMode(&_regulatory,fast),
-              fast?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs,
+        IOLog("Ath10kMac: WMI START_SCAN SUBMITTED id=0x%x request=0xa001 vdev=0 mode=%s channels=%u dwell=%u passive=%s sequence=9 bytes=%u credits=%u outstanding=%u\n",
+              state.id,quick?"connected-fast":(fast?"initial-fast":"manual-full"),
+              Ath10k::regulatoryScanCountForModeBand(&scanPolicy,fastFilter,band),
+              activeProbe?50u:(_connection.stage==Ath10k::LinkStage::Connected?100u:(fast?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),
+              activeProbe?"no":"yes",
               Ath10k::htcReadLE16(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress())+2)+8,_wmi.credits.available,_wmi.credits.outstanding);
     }
     if (!state.submitted) return state.status; // No retry after any failed attempt.
@@ -2701,9 +2735,11 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
     if (state.txConsumed && state.creditReturned && (state.started || state.cancelRequested) && state.terminal && (!state.stopSubmitted || state.stopConsumed)) {
         state.completed=true;state.status="scan-completed";
         // Success requires correlated STARTED and COMPLETED(reason=0), plus TX/credit.
-        IOLog("Ath10kMac: WMI START_SCAN PASS id=0x%x mode=%s channels=%u dwell=%u started=%s completed=yes reason=%u tx-consumed=yes credit-returned=yes elapsed=%llu ms\n",
-              state.id,fast?"initial-fast":"manual-full",Ath10k::regulatoryScanCountForMode(&_regulatory,fast),
-              fast?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs,
+        IOLog("Ath10kMac: WMI START_SCAN PASS id=0x%x mode=%s channels=%u dwell=%u passive=%s started=%s completed=yes reason=%u tx-consumed=yes credit-returned=yes elapsed=%llu ms\n",
+              state.id,quick?"connected-fast":(fast?"initial-fast":"manual-full"),
+              Ath10k::regulatoryScanCountForModeBand(&scanPolicy,fastFilter,band),
+              activeProbe?50u:(_connection.stage==Ath10k::LinkStage::Connected?100u:(fast?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),
+              activeProbe?"no":"yes",
               state.started?"yes":"no",state.reason,static_cast<unsigned long long>(state.elapsedMs));
     }
     return nullptr;

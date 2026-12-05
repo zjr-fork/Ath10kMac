@@ -605,7 +605,7 @@ const char *Ath10kPCIDevice::submitNetworkCE(UInt32 ce,Ath10kDMABuffer &buffer,U
         ++d.commands;d.lastCommandStage=static_cast<UInt32>(_connection.stage);d.lastCommandSecurity=_connection.securityPhase;
         d.lastCommandDisconnect=static_cast<UInt32>(_connection.disconnect);
         d.lastCommandAP=_connection.maintenance.step;d.lastCommandRadio=_connection.radio.step;
-        if(d.commands<=192)IOLog("Ath10kMac: CONNECTION WMI submit cmd=0x%x stage=%u security=%u disconnect=%u ap-step=%u radio-step=%u peers=%u credit-pending=%u\n",
+        if(d.commands<=192)ATH10K_LOG_VERBOSE("wmi-cmd","submit cmd=0x%x stage=%u security=%u disconnect=%u ap-step=%u radio-step=%u peers=%u credit-pending=%u",
             d.lastCommand,d.lastCommandStage,d.lastCommandSecurity,d.lastCommandDisconnect,d.lastCommandAP,d.lastCommandRadio,
             _connection.peerCount,_wmi.credits.outstanding);
     }

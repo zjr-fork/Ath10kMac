@@ -85,7 +85,7 @@ sha256:    cb4aa4796ed742722925d82eab92a85d9c400dda05e6f878b492264454b1b81d
 
 Ath10kMac 负责网卡与 Wi-Fi 连接。macOS 通过一个以太网风格的网络接口看到该连接；驱动不会为该网卡添加 macOS 常规的 Wi-Fi 控制界面。
 
-使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络。其菜单栏菜单可设置为登录时启动应用。Launch at Login 需要 macOS 13 或更高版本。
+使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。打开菜单栏 Wi-Fi 面板或主窗口时会自动扫描附近网络；连接状态下自动扫描覆盖 2.4G + 5G 的非 DFS 快速信道集合，并使用主动 Probe Request，手动扫描仍覆盖全部信道且对 DFS 保持被动扫描。扫描国家码取自 macOS 当前区域设置（`NSLocale`），由 App 随扫描请求传给驱动，不使用写死的国家码；如果系统区域设置与实际所在国家不一致，请先在“系统设置 → 通用 → 语言与地区”中修正。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络。其菜单栏菜单可设置为登录时启动应用。Launch at Login 需要 macOS 13 或更高版本。
 
 ### 应用多语言支持
 
@@ -163,19 +163,22 @@ make app
 
 kext 的 `Info.plist` 模板位于 `templates/Ath10kMac.kext/Contents/Info.plist`；`make kext` 会把它复制到 `build/out/Ath10kMac.kext`。
 
-调试日志默认开启，异常路径会以 `Ath10kMac: [tag]` 输出到内核日志：
+调试日志默认关闭：`make kext` 等同于 `make kext DEBUG_LOG=0`。需要排查异常时再临时开启：
 
 ```sh
 make kext DEBUG_LOG=1 DEBUG_LEVEL=2   # 0=error, 1=warn, 2=info, 3=verbose
-make kext DEBUG_LOG=0                 # 编译期移除全部调试日志
+make kext                             # 默认：编译期移除全部 ATH10K_LOG_* 调试日志
 ```
 
-日志只记录状态、计数、索引和错误码，不输出 SSID、BSSID、MAC、IP 或密钥。驱动稳定后可把 `DEBUG_LOG` 设为 `0`，再按需删除 `ATH10K_LOG_*` 调用。查看近期日志：
+开启 `DEBUG_LOG=1` 后，默认级别每 30 秒输出一条 `[health]` 运行快照（阶段、速率、收发计数、错误/丢包、WMI credit 等），异常路径额外输出 `[wmi]`、`[conn]`、`[tx]`、`[rx]`、`[power]` 等日志。需要逐条 WMI 命令历史时使用 `DEBUG_LEVEL=3`。启动/生命周期类的既有 `IOLog` 不在这组调试开关范围内。
+
+日志只记录状态、计数、索引和错误码，不输出 SSID、BSSID、MAC、IP 或密钥。默认已经是 `DEBUG_LOG=0`；需要时再开启，稳定后也可按需删除 `ATH10K_LOG_*` 调用。查看近期日志：
 
 ```sh
-log show --last 10m --style compact --info --debug \
-  --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"'
+sudo dmesg | grep -i 'Ath10kMac' | tail -100
 ```
+
+部分系统不会把第三方 kext 的 `IOLog` 写入统一日志；如果 `dmesg` 有输出而 `log show` 没有，直接以 `dmesg` 为准。
 
 GitHub Actions 会在 PR、分支 push（包括 PR 合并后的 main）和手动运行时同时构建 kext 与 app，并上传包含两者的 zip。
 
@@ -324,7 +327,7 @@ Not validated: other board entries such as QCA6174 hw3.2 + subsystem `1028:0310`
 
 Ath10kMac handles the card and the Wi-Fi connection. macOS sees that connection as an Ethernet-style network interface; the driver does not add macOS's usual Wi-Fi control interface for the card.
 
-Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Its menu bar menu can be set to launch the app at login. Launch at Login requires macOS 13 or later.
+Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Opening the menu bar Wi-Fi panel or the main window automatically scans for nearby networks; while connected it scans the fast non-DFS channel set across both 2.4 and 5 GHz using active Probe Requests, while a manual scan still covers all channels and remains passive on DFS. The scan country code is read from the current macOS region (`NSLocale`) and sent with each scan request; no country code is hardcoded. If the region does not match your actual location, correct it in System Settings → General → Language & Region. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Its menu bar menu can be set to launch the app at login. Launch at Login requires macOS 13 or later.
 
 ### App Localization
 
@@ -402,19 +405,22 @@ make app
 
 The kext `Info.plist` template lives at `templates/Ath10kMac.kext/Contents/Info.plist`; `make kext` copies it into `build/out/Ath10kMac.kext`.
 
-Debug logging is enabled by default and writes anomaly records with an `Ath10kMac: [tag]` prefix:
+Debug logging is disabled by default: plain `make kext` is equivalent to `make kext DEBUG_LOG=0`. Enable it temporarily when troubleshooting:
 
 ```sh
 make kext DEBUG_LOG=1 DEBUG_LEVEL=2   # 0=error, 1=warn, 2=info, 3=verbose
-make kext DEBUG_LOG=0                 # compile out every debug call
+make kext                             # default: compile out every ATH10K_LOG_* call
 ```
 
-Logs contain state, counters, indexes, and error codes only; SSID, BSSID, MAC, IP, and key material are not printed. Once the driver is stable, set `DEBUG_LOG=0` and remove the `ATH10K_LOG_*` calls at your convenience. To inspect recent records:
+With `DEBUG_LOG=1`, the default level emits a `[health]` snapshot every 30 seconds (stage, rates, TX/RX counters, errors/drops, WMI credits), while anomaly paths add `[wmi]`, `[conn]`, `[tx]`, `[rx]`, `[power]`, etc. Use `DEBUG_LEVEL=3` when per-command WMI history is required. Existing startup/lifecycle `IOLog` calls are outside this debug switch.
+
+Logs contain state, counters, indexes, and error codes only; SSID, BSSID, MAC, IP, and key material are not printed. The default is already `DEBUG_LOG=0`; enable it only when needed, and remove the `ATH10K_LOG_*` calls once the driver is stable. To inspect recent records:
 
 ```sh
-log show --last 10m --style compact --info --debug \
-  --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"'
+sudo dmesg | grep -i 'Ath10kMac' | tail -100
 ```
+
+Some systems do not route third-party kext `IOLog` records into unified logging; if `dmesg` has output while `log show` does not, use `dmesg`.
 
 GitHub Actions builds both the kext and app on pull requests, branch pushes (including merges to main), and manual runs, then uploads a zip containing both.
 
