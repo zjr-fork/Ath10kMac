@@ -460,8 +460,9 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 -(void)updateStatusIcon {
  if(!_statusItem.button)return;
  BOOL connected=_session&&_menuShowsConnected&&!_disconnecting;
+ BOOL connecting=!_failed&&(_waitingForDriver||_waitingForInitialScan||_scanInProgress||_disconnecting||(_session&&!_disconnecting&&!connected)||_wakeRecoveryPending);
  BOOL animating=!_failed&&(_waitingForDriver||_waitingForInitialScan||_scanInProgress||(_session&&!_disconnecting&&!connected));
- BOOL unavailable=_failed||!_driver;
+ BOOL unavailable=_failed||!_driver||(!connected&&!connecting);
  BOOL animateIcon=animating&&!unavailable;
  if(animateIcon&&!_statusIconAnimating){_statusIconCycle=0;_statusIconAnimating=YES;}
  if(!animateIcon)_statusIconAnimating=NO;
