@@ -23,7 +23,7 @@ Ath10kMac 是一个实验性的 macOS 内核扩展（kext），面向 Intel x86_
 
 - 新增 QCA9377 subsystem **144d:4133**（三星 NP800G5M-X06CN）支持，并把固件准备改为构建期自动枚举 `board-2.bin` 的精确 API2 条目：QCA6174 hw3.2 65 个 key / 27 份唯一 payload，QCA9377 hw1.1 37 个 key / 7 份唯一 payload，共生成 102 个 profile、34 份唯一 board。目标机器报告 `hw1.1`，选择 `board-api2-exact`，可以扫描网络、连接 WPA2（包括 AES/TKIP 混合组播密钥的 AP）、获取 DHCP 并通过双向流量测试。
 - 修复了主信道高于 14 的 AP 在 beacon 中携带 DS Parameter Set 时 5 GHz 网络无法被发现的问题。旧解析器会把整个 beacon 判为格式错误，导致受影响的 5 GHz 网络即使扫描访问了对应信道也从不出现。
-- 新增启动时的快速首次扫描。驱动现在以 200 ms 驻留时间扫描 22 个可连接的非 DFS 信道（约 4–5 秒），而不是 38 个信道各 500 ms（约 19 秒）。手动 Scan 仍覆盖全部 38 个信道，包括 DFS。配套应用也会复用驱动已完成的首次扫描，而不是立刻再发起一次完整扫描。
+- 新增启动时的快速首次扫描。驱动现在以 200 ms 驻留时间扫描最多 22 个可连接的非 DFS 信道（实际数量由监管策略决定，约 4–5 秒），而不是逐个扫描物理计划中的 38 个信道、每个 500 ms（约 19 秒）。手动 Scan 覆盖监管允许的全部信道（物理计划最多 38 个，包括 DFS）。配套应用也会复用驱动已完成的首次扫描，而不是立刻再发起一次完整扫描。
 - 扩展了 WPA2-Personal 安全路径，支持 AES/CCMP pairwise 加密，组密钥可以是 AES/CCMP 或 TKIP。这使得已测试的混合 WPA2 配置可用：该 AP 同时宣告 TKIP 与 CCMP pairwise 套件，并使用 TKIP 组密钥。TKIP pairwise 加密仍不受支持。
 - 修复了硬件卸载场景下 TKIP 组密钥的安装：RSN 密钥描述符中的两个 Michael MIC 密钥现在按固件期望的顺序交换，与 wpa_supplicant 一致。若不做这个交换，组播帧（DHCP 响应与 ARP）会 MIC 校验失败，应用可能显示 WPA2 已连接，但接口始终拿不到地址。
 - 新增并扩展了针对 QCA9377 识别、WPA2 安全套件解析、密钥安装/更新处理和安全诊断的回归测试。
@@ -63,7 +63,7 @@ Ath10kMac 是一个实验性的 macOS 内核扩展（kext），面向 Intel x86_
 | PCI subsystem | `144d:4133` |
 | ACPI 路径 | `PciRoot(0x0)/Pci(0x1D,0x4)/Pci(0x0,0x0)` |
 | 芯片版本 | `1`（hw1.1） |
-| 固件配置 | `QCA9377/hw1.1` |
+| 固件目录 | `QCA9377/hw1.0`（profile `QCA9377/hw1.1`） |
 | 固件版本 | `WLAN.TF.2.1-00021-QCARMSWP-1` |
 | 测试时 kext 版本 | `1.0.0` |
 | 测试系统 | macOS Sequoia 15.7.5（build 24G624） |
@@ -85,7 +85,7 @@ sha256:    cb4aa4796ed742722925d82eab92a85d9c400dda05e6f878b492264454b1b81d
 
 Ath10kMac 负责网卡与 Wi-Fi 连接。macOS 通过一个以太网风格的网络接口看到该连接；驱动不会为该网卡添加 macOS 常规的 Wi-Fi 控制界面。
 
-使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。打开菜单栏 Wi-Fi 面板或主窗口时会自动扫描附近网络；连接状态下自动扫描覆盖 2.4G + 5G 的非 DFS 快速信道集合，并使用主动 Probe Request，手动扫描仍覆盖全部信道且对 DFS 保持被动扫描。扫描国家码取自 macOS 当前区域设置（`NSLocale`），由 App 随扫描请求传给驱动，不使用写死的国家码；如果系统区域设置与实际所在国家不一致，请先在“系统设置 → 通用 → 语言与地区”中修正。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络。其菜单栏菜单可设置为登录时启动应用。Launch at Login 需要 macOS 13 或更高版本。
+使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。点击菜单栏 Wi-Fi 图标打开面板时会自动扫描附近网络；打开 Wi-Fi 设置窗口不会再次触发扫描，只显示最近一次扫描结果，可点“扫描”手动刷新。连接状态下自动扫描覆盖 2.4G + 5G 的非 DFS 快速信道集合，并使用主动 Probe Request；手动扫描覆盖监管允许的全部信道，且对 DFS 保持被动扫描。扫描国家码取自 macOS 当前区域设置（`NSLocale`），由 App 随扫描请求传给驱动，不使用写死的国家码；如果系统区域设置与实际所在国家不一致，请先在“系统设置 → 通用 → 语言与地区”中修正。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络。登录时启动可在 Wi-Fi 设置窗口中勾选 `Launch at Login`；该功能需要 macOS 13 或更高版本。状态菜单中的附近网络最多显示信号最强的 10 条；已保存网络只在当前扫描范围内显示，密码和优先顺序仍会保留。未连接且不处于扫描/连接过程时，菜单栏显示感叹号 Wi-Fi。
 
 ### 应用多语言支持
 
@@ -102,7 +102,7 @@ Ath10k Connectivity 提供英文和简体中文界面，并根据 macOS 的“�
 - `app/en.lproj/Localizable.strings`
 - `app/zh-Hans.lproj/Localizable.strings`
 
-`make app` 会把这两个目录复制到 `build/Ath10k Connectivity.app/Contents/Resources/`，并在 app 的 `Info.plist` 中设置 `CFBundleDevelopmentRegion=en`。覆盖范围包括主窗口、菜单栏、按钮、状态消息、网络诊断报告，以及 WPA2 握手和常见驱动错误；未知的底层驱动错误仍保留原始错误码，便于诊断。
+`make app` 会把这两个目录复制到 `build/Ath10k Connectivity.app/Contents/Resources/`，并在 app 的 `Info.plist` 中设置 `CFBundleDevelopmentRegion=en`。覆盖范围包括 Wi-Fi 设置窗口、菜单栏、按钮、状态消息、网络诊断报告，以及 WPA2 握手和常见驱动错误；未知的底层驱动错误仍保留原始错误码，便于诊断。
 
 新增或修改文案时，请同时更新两份 `.strings` 文件，并保持 `%@`、`%u`、`%x` 等格式占位符一致。界面代码通过 `app/Main.mm` 中的 `L(@"...")` 读取文案，然后运行：
 
@@ -265,7 +265,7 @@ These paths are local build results, not GitHub release packages. The driver is 
 
 - Added QCA9377 subsystem **144d:4133** (Samsung NP800G5M-X06CN) support and replaced per-profile firmware packaging with build-time enumeration of exact API2 board entries: 65 QCA6174 hw3.2 keys / 27 unique payloads and 37 QCA9377 hw1.1 keys / 7 unique payloads, for 102 generated profiles and 34 unique boards. The target machine reports `hw1.1`, selects `board-api2-exact`, and can scan networks, connect to WPA2 (including APs with AES/TKIP mixed group ciphers), obtain DHCP, and pass bidirectional traffic tests.
 - Fixed 5 GHz networks not being discovered when an AP on a primary channel above 14 carried a DS Parameter Set in its beacon. The old parser rejected the entire beacon as malformed, so affected 5 GHz networks never appeared even if the corresponding channel was scanned.
-- Added a fast initial scan at startup. The driver now scans 22 connectable non-DFS channels with a 200 ms dwell time (about 4–5 seconds) instead of 38 channels at 500 ms each (about 19 seconds). A manual Scan still covers all 38 channels, including DFS. The companion app also reuses the driver's completed initial scan instead of immediately starting another full scan.
+- Added a fast initial scan at startup. The driver now scans up to 22 connectable non-DFS channels with a 200 ms dwell time (the exact count depends on the regulatory policy, about 4–5 seconds) instead of scanning the 38 channels in the physical plan at 500 ms each (about 19 seconds). A manual Scan covers every channel allowed by the regulatory policy (the physical plan has at most 38, including DFS). The companion app also reuses the driver's completed initial scan instead of immediately starting another full scan.
 - Extended the WPA2-Personal security path to support AES/CCMP pairwise encryption with either AES/CCMP or TKIP group ciphers. This makes the tested mixed WPA2 configuration work: the AP advertises both TKIP and CCMP pairwise suites and uses a TKIP group key. TKIP pairwise encryption remains unsupported.
 - Fixed installation of TKIP group keys in the hardware-offload scenario: the two Michael MIC keys in the RSN key descriptor are now swapped in the order the firmware expects, matching wpa_supplicant. Without this swap, multicast frames (DHCP responses and ARP) fail the MIC check; the app may show WPA2 as connected, but the interface never obtains an address.
 - Added and extended regression tests covering QCA9377 identification, WPA2 security suite parsing, key installation/update handling, and security diagnostics.
@@ -305,7 +305,7 @@ This branch has been hardware-validated only on the following configuration; oth
 | PCI subsystem | `144d:4133` |
 | ACPI path | `PciRoot(0x0)/Pci(0x1D,0x4)/Pci(0x0,0x0)` |
 | Chip revision | `1` (hw1.1) |
-| Firmware configuration | `QCA9377/hw1.1` |
+| Firmware directory | `QCA9377/hw1.0` (profile `QCA9377/hw1.1`) |
 | Firmware version | `WLAN.TF.2.1-00021-QCARMSWP-1` |
 | Kext version at test time | `1.0.0` |
 | Tested system | macOS Sequoia 15.7.5 (build 24G624) |
@@ -327,7 +327,7 @@ Not validated: other board entries such as QCA6174 hw3.2 + subsystem `1028:0310`
 
 Ath10kMac handles the card and the Wi-Fi connection. macOS sees that connection as an Ethernet-style network interface; the driver does not add macOS's usual Wi-Fi control interface for the card.
 
-Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Opening the menu bar Wi-Fi panel or the main window automatically scans for nearby networks; while connected it scans the fast non-DFS channel set across both 2.4 and 5 GHz using active Probe Requests, while a manual scan still covers all channels and remains passive on DFS. The scan country code is read from the current macOS region (`NSLocale`) and sent with each scan request; no country code is hardcoded. If the region does not match your actual location, correct it in System Settings → General → Language & Region. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Its menu bar menu can be set to launch the app at login. Launch at Login requires macOS 13 or later.
+Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Clicking the menu bar Wi-Fi icon and opening its panel starts a nearby-network scan; opening the Wi-Fi settings window does not trigger another scan and shows the latest results, with a Scan button for a manual refresh. While connected, the automatic scan covers the fast non-DFS channel set across both 2.4 and 5 GHz using active Probe Requests; a manual scan covers every channel allowed by the regulatory policy and remains passive on DFS. The scan country code is read from the current macOS region (`NSLocale`) and sent with each scan request; no country code is hardcoded. If the region does not match your actual location, correct it in System Settings → General → Language & Region. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Launch at Login can be enabled with the `Launch at Login` checkbox in the Wi-Fi settings window; it requires macOS 13 or later. The status menu shows at most the 10 strongest nearby networks; saved networks appear only while in range, while their passwords and priority are retained. The menu bar shows the exclamation-mark Wi-Fi icon when not connected and not actively scanning or connecting.
 
 ### App Localization
 
@@ -344,7 +344,7 @@ Localization resources live at:
 - `app/en.lproj/Localizable.strings`
 - `app/zh-Hans.lproj/Localizable.strings`
 
-`make app` copies both directories into `build/Ath10k Connectivity.app/Contents/Resources/` and sets `CFBundleDevelopmentRegion=en` in the app's `Info.plist`. Coverage includes the main window, menu bar, buttons, status messages, the network diagnostics report, WPA2 handshake failures, and common driver errors; unknown low-level driver errors keep their original codes for diagnostics.
+`make app` copies both directories into `build/Ath10k Connectivity.app/Contents/Resources/` and sets `CFBundleDevelopmentRegion=en` in the app's `Info.plist`. Coverage includes the Wi-Fi settings window, menu bar, buttons, status messages, the network diagnostics report, WPA2 handshake failures, and common driver errors; unknown low-level driver errors keep their original codes for diagnostics.
 
 When adding or changing UI text, update both `.strings` files and keep format placeholders such as `%@`, `%u`, and `%x` consistent. UI code reads strings through `L(@"...")` in `app/Main.mm`, then run:
 
