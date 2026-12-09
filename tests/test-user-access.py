@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile actual authorization and dispatch methods with task/IOKit test doubles."""
 from pathlib import Path
-import subprocess, tempfile
+import os, shlex, subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 s=(root/'src/kext/Ath10kUserClient.cpp').read_text()
 policy=s[s.index('static bool athControlAllowed'):s.index('bool Ath10kUserClient::start')]
@@ -58,6 +58,6 @@ int main(){
 '''
 with tempfile.TemporaryDirectory() as tmp:
  p=Path(tmp)/'access.cpp';p.write_text(stub+policy+dispatch+main)
- subprocess.run(['c++','-std=c++17','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(p),'-o',tmp+'/access'],check=True)
+ subprocess.run(shlex.split(os.environ.get('CXX','c++'))+['-std=c++17','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(p),'-o',tmp+'/access'],check=True)
  subprocess.run([tmp+'/access'],check=True)
 print('UserClient access: local/root, revoked access, transferred port, malformed input, task lifetime passed')

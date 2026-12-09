@@ -88,16 +88,28 @@ bool Ath10kPCIDevice::start(IOService *provider)
     if(auto *timeout=OSDynamicCast(OSNumber,getProperty("Ath10kBeaconTimeoutMs"))){
         const UInt32 value=timeout->unsigned32BitValue();_connection.beaconTimeoutMs=value>=10000 && value<=120000?value:30000;
     }
-    IOLog("Ath10kMac: start v1.0.0 (BootFix-B.1; deferred device initialization)\n");
-    setProperty("Ath10kBuildTag", "BootFix-B.1");
-    IOLog("Ath10kMac: BootFix-B.1 start: super::start begin\n");
+    IOLog("Ath10kMac: start v1.0.0 (BootFix-B.3b; deferred device initialization)\n");
+    setProperty("Ath10kBuildTag", "BootFix-B.3b");
+    setProperty("Ath10kPMInitialOnConfirmed",false);
+    setProperty("Ath10kPowerDriverRegistered",false);
+    setProperty("Ath10kPowerDriverRegistrationResult",static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)),64);
+    setProperty("Ath10kPowerInitialRequestResult",static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)),64);
+    setProperty("Ath10kRuntimeArmingResult",static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)),64);
+    IOLog("Ath10kMac: BootFix-B.3b start: super::start begin\n");
 
+    _pmTraceLock=IOLockAlloc();
+    setProperty("Ath10kPMTraceAvailable",_pmTraceLock!=nullptr);
+    setProperty("Ath10kPMDriverGeneration",getRegistryEntryID(),64);
+    pmTraceSnapshot(Ath10k::PMTraceEvent::BeforeSuperStart,provider);
     if (!super::start(provider)) {
         IOLog("Ath10kMac: super::start failed\n");
         return false;
     }
 
-    IOLog("Ath10kMac: BootFix-B.1 start: super::start complete\n");
+    IOLog("Ath10kMac: BootFix-B.3b start: super::start complete\n");
+    _powerManaged = true; // The network superclass owns PMinit/joinPMtree.
+    setProperty("Ath10kPMInitReturned",true);
+    pmTraceSnapshot(Ath10k::PMTraceEvent::AfterSuperStart,provider);
     _pci = OSDynamicCast(IOPCIDevice, provider);
     if (!_pci) {
         IOLog("Ath10kMac: provider is not IOPCIDevice\n");
@@ -118,6 +130,16 @@ bool Ath10kPCIDevice::start(IOService *provider)
         return false;
     }
 
+    // Reserve the worker before enabling hardware or publishing the service.
+    _deferredProbeCall = thread_call_allocate_with_priority(
+        deferredProbeCall, this, THREAD_CALL_PRIORITY_USER);
+    if (!_deferredProbeCall) {
+        ath10kSetRecoveryStatus(_pci, "probe-worker-unavailable", "Deferred worker allocation failed; Wi-Fi disabled");
+        _pci->close(this);
+        _pci = nullptr;
+        return false;
+    }
+
     _originalCommand = _pci->configRead16(kIOPCIConfigCommand);
     _pci->setMemoryEnable(true);
     _pci->setBusMasterEnable(true);
@@ -125,37 +147,32 @@ bool Ath10kPCIDevice::start(IOService *provider)
     dumpPCIConfig();
     dumpPCICapabilities();
 
-    IOLog("Ath10kMac: BootFix-B.1 start: BAR0 map begin\n");
+    IOLog("Ath10kMac: BootFix-B.3b start: BAR0 map begin\n");
     if (!mapBAR0()) {
         IOLog("Ath10kMac: BAR0 mapping failed\n");
+        cancelDeferredProbe();
         _pci->configWrite16(kIOPCIConfigCommand, _originalCommand);
         _pci->close(this);
         _pci = nullptr;
         return false;
     }
 
-    IOLog("Ath10kMac: BootFix-B.1 start: BAR0 map complete\n");
+    IOLog("Ath10kMac: BootFix-B.3b start: BAR0 map complete\n");
     _regs.attach(_bar0, _bar0Map->getLength());
     validateRegisterLayer();
     dumpHardwareCandidates();
 
+    // Observers are optional and never authorize or initiate hardware transitions.
+    preparePMObservers();
     // Publish the service before the lengthy target/firmware probe. The probe
     // runs on a normal-priority thread call so IOConfigThread can return and
     // macOS can finish booting while Wi-Fi initialization continues.
     ath10kSetRecoveryStatus(_pci, "probe-queued", "PCI setup complete; firmware probe is queued");
-    IOLog("Ath10kMac: BootFix-B.1 start: registerService begin\n");
+    IOLog("Ath10kMac: BootFix-B.3b start: registerService begin\n");
     registerService();
-    IOLog("Ath10kMac: BootFix-B.1 start: registerService complete\n");
-    _deferredProbeCall = thread_call_allocate_with_priority(
-        deferredProbeCall, this, THREAD_CALL_PRIORITY_USER);
-    if (_deferredProbeCall) {
-        thread_call_enter(_deferredProbeCall);
-        IOLog("Ath10kMac: deferred target probe queued; network becomes available after initialization\n");
-        return true;
-    }
-
-    IOLog("Ath10kMac: deferred probe worker unavailable; falling back to synchronous initialization\n");
-    runDeferredProbe();
+    IOLog("Ath10kMac: BootFix-B.3b start: registerService complete\n");
+    thread_call_enter(_deferredProbeCall);
+    IOLog("Ath10kMac: deferred target probe queued; network becomes available after initialization\n");
     return true;
 }
 
@@ -178,24 +195,25 @@ void Ath10kPCIDevice::runDeferredProbe()
     IOLog("Ath10kMac: deferred target probe begin\n");
     ath10kSetRecoveryStatus(_pci, "probe-running", "Firmware and runtime initialization are in progress");
     const char *probeFailure = "target-probe-did-not-run";
+    IOReturn armingResult = kIOReturnNotReady;
 
     // 0.0.91 probes for a device-specific IOMapper, but a null result is valid
     // on systems without an iommu-parent. IODMACommand::kMapped is still used
     // with the default/null mapper path, and all potentially double-buffered
     // memory is explicitly synchronized around DMA ownership changes.
-    IOLog("Ath10kMac: BootFix-B.1 deferred: DMA mapper begin\n");
+    IOLog("Ath10kMac: BootFix-B.3b deferred: DMA mapper begin\n");
     if (prepareDeviceDMAMapper()) {
-        IOLog("Ath10kMac: BootFix-B.1 deferred: DMA mapper complete\n");
+        IOLog("Ath10kMac: BootFix-B.3b deferred: DMA mapper complete\n");
         if (powerIOBlocked()) {
             IOLog("Ath10kMac: deferred CE allocation skipped: power event pending\n");
             ath10kSetRecoveryStatus(_pci, "probe-power-blocked", "Power event blocked CE allocation");
             return;
         }
-        IOLog("Ath10kMac: BootFix-B.1 deferred: CE allocation begin\n");
+        IOLog("Ath10kMac: BootFix-B.3b deferred: CE allocation begin\n");
         if (allocateCERings()) {
-            IOLog("Ath10kMac: BootFix-B.1 deferred: CE allocation complete\n");
+            IOLog("Ath10kMac: BootFix-B.3b deferred: CE allocation complete\n");
             const bool targetReady = probeTarget();
-            IOLog("Ath10kMac: BootFix-B.1 deferred: target probe returned %s\n", targetReady ? "ready" : "failed");
+            IOLog("Ath10kMac: BootFix-B.3b deferred: target probe returned %s\n", targetReady ? "ready" : "failed");
             if (!targetReady)
                 probeFailure = "target-probe-failed";
             // A failed or blocked probe is not permission to allocate more
@@ -213,47 +231,61 @@ void Ath10kPCIDevice::runDeferredProbe()
         IOLog("Ath10kMac: DMA mapping policy preparation failed; invasive Phase 2 test skipped\n");
     }
 
-    if(_wmiLive.active && !prepareNetwork())
-        _wmiWorkLoop->runAction(controlWMIRuntime,this,const_cast<char *>("network-attach-failed"));
-    // No worker runs until probeTarget has transferred its wake/DMA ownership.
+    // Publish probe diagnostics before the network framework enables PM callbacks.
     publishDiagnosticProperties();
-    if (_wmiLive.active && _wmiWorkLoop && !preparePowerNotifications())
-        _wmiWorkLoop->runAction(controlWMIRuntime,this,const_cast<char *>("power-notification-registration-failed"));
-    if (_wmiLive.active && _wmiWorkLoop) {
-        PMinit();
-        _powerManaged = true;
-        // Join the provider's power plane before registering our state table.
-        // Describe both the power consumed from PCI and supplied to children.
-        static IOPMPowerState states[2] = {
-            {kIOPMPowerStateVersion1,0,0,0,0,0,0,0,0,0,0,0},
-            {kIOPMPowerStateVersion1,kIOPMDeviceUsable,kIOPMPowerOn,kIOPMPowerOn,0,0,0,0,0,0,0,0}
-        };
-        _pci->joinPMtree(this);
-        const IOReturn registered=registerPowerDriver(this, states, 2);
-        setProperty("Ath10kPowerDriverRegistrationResult",static_cast<UInt64>(static_cast<UInt32>(registered)),64);
-        setProperty("Ath10kPowerDriverRegistered",registered==kIOReturnSuccess);
-        if (registered != kIOReturnSuccess) {
-            _wmiWorkLoop->runAction(controlWMIRuntime, this, const_cast<char *>("power-registration-failed"));
-        } else {
-            const IOReturn requested=changePowerStateTo(1);
-            setProperty("Ath10kPowerInitialRequestResult",static_cast<UInt64>(static_cast<UInt32>(requested)),64);
-            IOLog("Ath10kMac: POWER registration=0x%x initial-request=0x%x\n",static_cast<UInt32>(registered),static_cast<UInt32>(requested));
-            if(requested!=kIOReturnSuccess)
-                _wmiWorkLoop->runAction(controlWMIRuntime,this,const_cast<char *>("power-initial-request-failed"));
-            else
-                _wmiWorkLoop->runAction(controlWMIRuntime, this);
+    bool prerequisitesReady = _wmiLive.prepared && _wmiWorkLoop && !powerIOBlocked();
+    if (prerequisitesReady && !powerIOBlocked()) {
+        pmTraceSnapshot(Ath10k::PMTraceEvent::BeforeNetworkAttach,_pci);
+        const bool networkReady=prepareNetwork();
+        pmTraceSnapshot(Ath10k::PMTraceEvent::AfterNetworkAttach,_pci);
+        if (!networkReady || !_pmRegistrationSubmitted || !pmPropertyPresent(this)) {
+            prerequisitesReady = false;
+            probeFailure = networkReady ? "power-registration-failed" : "network-attach-failed";
         }
     }
-    if (_wmiLive.active && !_dmaQuarantine) {
-        ath10kSetRecoveryStatus(_pci, "ready", "Firmware runtime is active; waiting for app scan/connect");
-    } else {
+    // Keep the priority notifier registration after network preparation, so
+    // it cannot race the earlier ungated TX/RX allocation. Device PM is now registered.
+    if (prerequisitesReady && !powerIOBlocked() && !preparePowerNotifications()) {
+        prerequisitesReady=false;
+        probeFailure="power-notification-registration-failed";
+    }
+    // The policy-maker callback runs under the network gate. Wait only here,
+    // on the deferred thread, after attachInterface has returned.
+    if (prerequisitesReady && !powerIOBlocked()) {
+        const IOReturn requested=changePowerStateTo(1);
+        pmTraceEvent(Ath10k::PMTraceEvent::InitialRequestResult,static_cast<UInt32>(requested));
+        pmTraceSnapshot(Ath10k::PMTraceEvent::AfterInitialRequest,_pci);
+        setProperty("Ath10kPowerInitialRequestResult",static_cast<UInt64>(static_cast<UInt32>(requested)),64);
+        if(requested!=kIOReturnSuccess) {
+            prerequisitesReady=false;
+            probeFailure="power-initial-request-failed";
+        } else if (!waitForInitialPower()) {
+            prerequisitesReady=false;
+            probeFailure="power-initial-on-not-confirmed";
+        }
+    }
+    if (_wmiLive.prepared && _wmiWorkLoop && prerequisitesReady && !powerIOBlocked()) {
+        armingResult = _wmiWorkLoop->runAction(controlWMIRuntime, this);
+        setProperty("Ath10kRuntimeArmingResult",static_cast<UInt64>(static_cast<UInt32>(armingResult)),64);
+        if (armingResult != kIOReturnSuccess) {
+            prerequisitesReady=false;
+            probeFailure = "runtime-arming-failed";
+        } else if (!powerIOBlocked() && _networkInterface) {
+            // Do not expose a BSD client before PM and runtime are ready.
+            _networkInterface->registerService();
+        }
+    }
+    if (!prerequisitesReady && _wmiWorkLoop && !powerIOBlocked()) {
+        _wmiWorkLoop->runAction(controlWMIRuntime,this,const_cast<char *>(probeFailure));
+    }
+    if (!_wmiLive.active && !powerIOBlocked()) {
         const bool hasRuntimeFailure = _wmiLive.status &&
-            strcmp(_wmiLive.status, "not-run") != 0;
+            strcmp(_wmiLive.status, "not-run") != 0 && strcmp(_wmiLive.status, "prepared") != 0;
         const char *detail = _dmaQuarantine ? "DMA safety quarantine blocked initialization" :
             (hasRuntimeFailure ? _wmiLive.status : probeFailure);
         ath10kSetRecoveryStatus(_pci, "probe-failed", detail);
     }
-    if (_wmiLive.active && !_dmaQuarantine) {
+    if (armingResult == kIOReturnSuccess && _wmiLive.active && !_dmaQuarantine && !powerIOBlocked()) {
         IOLog("Ath10kMac: READY %s pci-rev=%02x BAR0=%p len=0x%llx\n",
               chipName(), _revisionId, _bar0,
               (unsigned long long)_bar0Map->getLength());
@@ -315,32 +347,28 @@ void Ath10kPCIDevice::stop(IOService *provider)
     if (_reprobeRequested)
         ath10kSetRecoveryStatus(provider, "stop-started", "Driver stop began for a requested recovery rematch");
     IOLog("Ath10kMac: stop %s\n", chipName());
+    releasePMObservers();
     releasePowerNotifications();
+    // Quiesce while the PM relationship and hardware gate still exist.
+    const bool releaseDMA = preparePowerTeardown();
     if (_powerManaged) { PMstop(); _powerManaged=false; }
+    _pmStopping=true; // PM callbacks drained; no further hardware teardown via releaseWMIRuntime.
+    pmTraceEvent(Ath10k::PMTraceEvent::Stop);
+    if (_pci && _pmTraceLock) {
+        IOLockLock(_pmTraceLock);
+        pmTracePublish(_pci,true);
+        IOLockUnlock(_pmTraceLock);
+    }
     releaseWMIRuntime();
     Ath10k::wipeConnectionSecrets(_connection);
     releaseRXReserve();
 
-    if (_runtimeActive || _runtimeInterruptsEnabled) {
-        const bool irqStopOk = stopRuntimeCEIRQ();
-        const bool resetOk = irqStopOk && quiesceTargetAfterBMI();
-        if (resetOk)
-            releaseTargetWake(_runtimeWakeAsserted);
-        else
-            _dmaQuarantine = true;
-        _runtimeWakeAsserted = false;
-        IOLog("Ath10kMac: Phase 3 runtime stop irq=%s reset=%s\n",
-              irqStopOk ? "yes" : "no", resetOk ? "yes" : "no");
-    }
-
-    const bool releaseDMA = stopDMAForRelease();
     if (_reprobeRequested) {
         ath10kSetRecoveryStatus(provider,
             releaseDMA && !_dmaQuarantine ? "stop-dma-released" : "stop-dma-blocked",
-            releaseDMA && !_dmaQuarantine ? "DMA ownership was released safely" :
+            releaseDMA && !_dmaQuarantine ? "DMA release checks passed; rematch permitted" :
                 "Safe DMA release failed; provider rematch was withheld");
     }
-    restorePCIeBringupParity();
     if (releaseDMA) {
         _ceDiagBounce.release();
         _bmiRequestBuffer.release();
@@ -362,10 +390,7 @@ void Ath10kPCIDevice::stop(IOService *provider)
     unmapBAR0();
 
     if (_pci) {
-        if (!_dmaQuarantine)
-            _pci->configWrite16(kIOPCIConfigCommand, _originalCommand);
-        else
-            _pci->setBusMasterEnable(false);
+        // Never restore bus mastering after PMstop. A new instance owns re-enable.
         if (_pci->isOpen(this))
             _pci->close(this);
         _pci = nullptr;
@@ -387,25 +412,21 @@ void Ath10kPCIDevice::stop(IOService *provider)
 void Ath10kPCIDevice::free()
 {
     cancelDeferredProbe();
+    releasePMObservers();
     releasePowerNotifications();
+    // Quiesce while the PM relationship and hardware gate still exist.
+    const bool releaseDMA = preparePowerTeardown();
     if (_powerManaged) { PMstop(); _powerManaged=false; }
+    _pmStopping=true; // PM callbacks drained; no further hardware teardown via releaseWMIRuntime.
+    pmTraceEvent(Ath10k::PMTraceEvent::Stop);
+    if (_pci && _pmTraceLock) {
+        IOLockLock(_pmTraceLock);
+        pmTracePublish(_pci,true);
+        IOLockUnlock(_pmTraceLock);
+    }
     releaseWMIRuntime();
     Ath10k::wipeConnectionSecrets(_connection);
     releaseRXReserve();
-    if (_runtimeActive || _runtimeInterruptsEnabled) {
-        const bool irqStopOk = stopRuntimeCEIRQ();
-        const bool resetOk = irqStopOk && quiesceTargetAfterBMI();
-        if (resetOk)
-            releaseTargetWake(_runtimeWakeAsserted);
-        else
-            _dmaQuarantine = true;
-        _runtimeWakeAsserted = false;
-        IOLog("Ath10kMac: Phase 3 runtime free irq=%s reset=%s\n",
-              irqStopOk ? "yes" : "no", resetOk ? "yes" : "no");
-    }
-
-    const bool releaseDMA = stopDMAForRelease();
-    restorePCIeBringupParity();
     if (releaseDMA) {
         _ceDiagBounce.release();
         _bmiRequestBuffer.release();
@@ -426,6 +447,7 @@ void Ath10kPCIDevice::free()
     _regs.detach();
     unmapBAR0();
     if(_networkWorkLoop){_networkWorkLoop->release();_networkWorkLoop=nullptr;}
+    if (_pmTraceLock) { IOLockFree(_pmTraceLock); _pmTraceLock=nullptr; }
     super::free();
 }
 
@@ -990,7 +1012,7 @@ bool Ath10kPCIDevice::prepareWMIRuntime()
     if (!_wmiTimer) return false;
     if (_wmiWorkLoop->addEventSource(_wmiTimer)!=kIOReturnSuccess) return false;
     _wmiTimerAdded=true;
-    _wmiLive.active=true;
+    _wmiLive.prepared=true;
     _wmiLive.status="prepared";
     return true; // start() arms only after probeTarget finishes ownership transfer.
 }
@@ -1001,10 +1023,17 @@ IOReturn Ath10kPCIDevice::controlWMIRuntime(OSObject *owner, void *reason,
     auto *self=OSDynamicCast(Ath10kPCIDevice,owner);
     if (!self) return kIOReturnBadArgument;
     if (reason) {
+        if (self->_pmStopping) return kIOReturnSuccess;
+        if (!self->pmCanQuiesce()) {
+            self->quarantineRuntimeWithoutMMIO(static_cast<const char *>(reason));
+            return kIOReturnNotReady;
+        }
         self->endWMIRuntime(static_cast<const char *>(reason));
         return kIOReturnSuccess;
     }
-    if (!self->_wmiLive.active || !self->_wmiTimer || self->powerIOBlocked()) return kIOReturnNotReady;
+    if (!self->_wmiLive.prepared || !self->_wmiTimer || self->_dmaQuarantine || self->powerIOBlocked()) return kIOReturnNotReady;
+    if (!self->pmReadyForRuntime()) return kIOReturnNotReady;
+    if (self->_wmiLive.active) return kIOReturnSuccess; // Already armed.
     if (self->_wmiTimer->setTimeoutMS(10)!=kIOReturnSuccess) {
         self->endWMIRuntime("runtime-timer-failed");
         return kIOReturnError;
@@ -1012,8 +1041,16 @@ IOReturn Ath10kPCIDevice::controlWMIRuntime(OSObject *owner, void *reason,
     if(!self->prepareRuntimePower()){self->endWMIRuntime("runtime-wake-lock-allocation");return kIOReturnError;}
     const char *irqError=self->startRuntimeWorkerIRQ();
     if(irqError){self->endWMIRuntime(irqError);return kIOReturnError;}
+    // The work-loop gate prevents bottom halves and control commands
+    // from observing a partially armed runtime.
+    if (self->powerIOBlocked() || !self->pmReadyForRuntime()) return kIOReturnNotReady;
+    self->_wmiLive.active=true;
     self->_wmiLive.status=self->_runtimeIRQArmed?(self->_irqMessaged?"active-msi-worker":"active-intx-worker"):"active-polling";
-    self->publishWMIRuntimeProperties();
+    self->publishDiagnosticProperties();
+    if (self->_pci) {
+        self->_pci->setProperty("Ath10kRecoveryPhase", "ready");
+        self->_pci->setProperty("Ath10kRecoveryDetail", "Firmware runtime is active; waiting for app scan/connect");
+    }
     IOLog("Ath10kMac: WMI RUNTIME ACTIVE mode=%s watchdog=10ms CE1+CE2 budget=32 HTT budget=64\n",self->_wmiLive.status);
     return kIOReturnSuccess;
 }
@@ -1022,6 +1059,7 @@ const char *Ath10kPCIDevice::serviceRuntime()
 {
     uint64_t tick=0,tickNS=0;clock_get_uptime(&tick);absolutetime_to_nanoseconds(tick,&tickNS);
     const UInt64 tickMs=tickNS/1000000u;
+    pmTraceRuntimeSample(tickMs);
     const bool maintenance=tickMs-_wmiLive.lastMaintenanceMs>=1000;
     const UInt64 started=Ath10k::uptimeNS();
     _rxDeliveryBatch=ATH10K_RX_BATCH;
@@ -1116,7 +1154,7 @@ void Ath10kPCIDevice::wmiTimerFired(OSObject *owner,IOTimerEventSource *timer)
 void Ath10kPCIDevice::endWMIRuntime(const char *reason)
 {
     // Called only under the work-loop gate, including stop/PM/shutdown paths.
-    if (!_wmiLive.active) return;
+    if (!_wmiLive.prepared && !_wmiLive.active) return;
     IOLog("Ath10kMac: RUNTIME STOP context reason=%s stage=%u security=%u disconnect=%u peers=%u cmd=0x%x wmi-owned=%u credit-pending=%u tx-owned=%u first-error=%s\n",
         reason,static_cast<UInt32>(_connection.stage),_connection.securityPhase,static_cast<UInt32>(_connection.disconnect),
         _connection.peerCount,_connection.diagnostics.lastCommand,_connection.wmiOwned,_wmi.credits.outstanding,_connection.txOwned,_connection.error);
@@ -1130,6 +1168,7 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
     networkLink(false);
     if(_connection.stage!=Ath10k::LinkStage::Disabled){_connection.stage=Ath10k::LinkStage::Failed;_connection.error=reason;}
     _wmiLive.active=false;
+    _wmiLive.prepared=false;
     _wmiLive.status=reason;
     if (_rxSetup.attempted) _rxSetup.status=reason;
     if (_wmiVdevCreate.attempted && !_wmiVdevCreate.completed) _wmiVdevCreate.status=reason;
@@ -1179,10 +1218,12 @@ void Ath10kPCIDevice::releaseWMIRuntime()
 
 IOReturn Ath10kPCIDevice::setPowerState(unsigned long state, IOService *device)
 {
-    (void)device;
+    pmTraceEvent(Ath10k::PMTraceEvent::SetStateEnter,static_cast<UInt32>(state),device==this);
     setProperty("Ath10kPowerLastDeviceOrdinal",static_cast<UInt64>(state),64);
-    const IOReturn result=requestPowerEvent(state?Ath10k::PowerEvent::DeviceOn:Ath10k::PowerEvent::DeviceOff);
+    const IOReturn result=(device!=this || state>1)?kIOReturnBadArgument:
+        requestPowerEvent(state?Ath10k::PowerEvent::DeviceOn:Ath10k::PowerEvent::DeviceOff);
     setProperty("Ath10kPowerLastDeviceResult",static_cast<UInt64>(static_cast<UInt32>(result)),64);
+    pmTraceEvent(Ath10k::PMTraceEvent::SetStateReturn,static_cast<UInt32>(state),static_cast<UInt32>(result));
     return result==kIOReturnSuccess?kIOPMAckImplied:static_cast<IOReturn>(Ath10k::kPowerFailureAckTimeoutUS);
 }
 
@@ -1300,7 +1341,7 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kWMIScanChannelCount",Ath10k::regulatoryScanCount(&scanPolicy),32);
     setProperty("Ath10kWMIScanMode",_wmiScan.connectedQuick?"connected-fast":(_wmiScan.generation==0?"initial-fast":"manual-full"));
     setProperty("Ath10kWMIScanPassive",_wmiScan.connectedQuick?false:true);
-    setProperty("Ath10kWMIScanActiveDwellMs",_wmiScan.connectedQuick?50u:(_connection.stage==Ath10k::LinkStage::Connected?100u:(_wmiScan.generation==0?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),32);
+    setProperty("Ath10kWMIScanActiveDwellMs",_wmiScan.connectedQuick?150u:(_connection.stage==Ath10k::LinkStage::Connected?150u:(_wmiScan.generation==0?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),32);
     setProperty("Ath10kWMIScanQuickChannelCount",_wmiScan.connectedQuick?
         Ath10k::regulatoryScanCountForModeBand(&scanPolicy,true,_wmiScan.connectedBand):0,32);
     setProperty("Ath10kWMIScanBand",_wmiScan.connectedQuick?"2.4GHz+5GHz":"both");
@@ -1385,6 +1426,7 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kWMIEchoCookie",(UInt64)_wmiEcho.cookie,64);
     setProperty("Ath10kWMIEchoElapsedMs",_wmiEcho.elapsedMs,64);
     setProperty("Ath10kWMIRuntimeAttempted",_wmiLive.attempted);
+    setProperty("Ath10kWMIRuntimePrepared",_wmiLive.prepared);
     setProperty("Ath10kWMIRuntimeActive",_wmiLive.active);
     setProperty("Ath10kWMIRuntimeStatus",_wmiLive.status);
     setProperty("Ath10kWMIRuntimeMode",_wmiLive.active?(_runtimeIRQArmed?
@@ -2741,7 +2783,7 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
         IOLog("Ath10kMac: WMI START_SCAN SUBMITTED id=0x%x request=0xa001 vdev=0 mode=%s channels=%u dwell=%u passive=%s sequence=9 bytes=%u credits=%u outstanding=%u\n",
               state.id,quick?"connected-fast":(fast?"initial-fast":"manual-full"),
               Ath10k::regulatoryScanCountForModeBand(&scanPolicy,fastFilter,band),
-              activeProbe?50u:(_connection.stage==Ath10k::LinkStage::Connected?100u:(fast?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),
+              activeProbe?150u:(_connection.stage==Ath10k::LinkStage::Connected?150u:(fast?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),
               activeProbe?"no":"yes",
               Ath10k::htcReadLE16(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress())+2)+8,_wmi.credits.available,_wmi.credits.outstanding);
     }
@@ -2796,7 +2838,7 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
         IOLog("Ath10kMac: WMI START_SCAN PASS id=0x%x mode=%s channels=%u dwell=%u passive=%s started=%s completed=yes reason=%u tx-consumed=yes credit-returned=yes elapsed=%llu ms\n",
               state.id,quick?"connected-fast":(fast?"initial-fast":"manual-full"),
               Ath10k::regulatoryScanCountForModeBand(&scanPolicy,fastFilter,band),
-              activeProbe?50u:(_connection.stage==Ath10k::LinkStage::Connected?100u:(fast?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),
+              activeProbe?150u:(_connection.stage==Ath10k::LinkStage::Connected?150u:(fast?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),
               activeProbe?"no":"yes",
               state.started?"yes":"no",state.reason,static_cast<unsigned long long>(state.elapsedMs));
     }
@@ -6807,7 +6849,7 @@ bool Ath10kPCIDevice::probeTarget()
                           bootDownloadConfigOk && firmwareOk && bootOk && cleanupOk &&
                           (runtimeOk || quiesceOk) &&
                           !_initConfigTargetDirty && !_dmaQuarantine;
-    const char *lifetime = runtimeOk ? "runtime-active" :
+    const char *lifetime = runtimeOk ? "runtime-prepared" :
                            (quiesceOk ? "safe-reset" : "failed/not-run");
     IOLog("Ath10kMac: phase2 BMI+PREREQ %s cold-init=%s chip=%s warm=%s final-ce=%s diag-read=%s diag-write=%s init-config=%s wake-cpu=%s bmi-target-info=%s bmi-read-memory=%s board-prereq=%s target-version=0x%08x target-type=0x%08x board=0x%08x cal=0x%08x lifetime=%s ce7-transactions=%u ce7-writes=%u bmi-reads=%u parity-restored=%s\n",
           complete ? "COMPLETE" : "PARTIAL",

@@ -58,7 +58,8 @@ public:
         const UInt32 cmd=Ath10k::wmiReadLE32(f+8);
         if(cmd==0x3001){
             ++starts;assert(Ath10k::wmiReadLE32(f+16)==0xa037);
-            assert(Ath10k::wmiReadLE32(f+40)==100 && Ath10k::wmiReadLE32(f+44)==150);
+            // Connected passive scan uses 150 ms for both dwell fields (>100 ms beacon interval).
+            assert(Ath10k::wmiReadLE32(f+40)==150 && Ath10k::wmiReadLE32(f+44)==150);
         }else{
             ++stops;assert(cmd==0x3002 && f[14]==78 && Ath10k::htcReadLE16(f+2)==24);
             assert(Ath10k::wmiReadLE32(f+16)==0xa001 && Ath10k::wmiReadLE32(f+20)==0xa037);
@@ -228,7 +229,7 @@ int main() {
     // Connected quick scan is active and non-DFS; DFS/full scans remain passive.
     assert(Ath10k::buildWMIScan(frame,sizeof(frame),2,Ath10k::kWMIScanId,true,nullptr,true,0,true));
     assert(Ath10k::wmiReadLE32(frame+80)==22);
-    assert(Ath10k::wmiReadLE32(frame+16+4*6)==50);   // active dwell
+    assert(Ath10k::wmiReadLE32(frame+16+4*6)==150);  // active dwell
     assert(Ath10k::wmiReadLE32(frame+16+4*14)==0x30); // no PASSIVE flag
     assert(Ath10k::wmiReadLE32(frame+96)==3);         // probe count
 }

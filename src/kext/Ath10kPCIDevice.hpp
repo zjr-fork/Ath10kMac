@@ -13,6 +13,7 @@
 #include <kern/thread_call.h>
 #include "Ath10kPerformance.hpp"
 #include "Ath10kPower.hpp"
+#include "Ath10kPMTrace.hpp"
 #include <IOKit/IONotifier.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include "Ath10kHw.hpp"
@@ -32,6 +33,7 @@
 #include <IOKit/IOUserClient.h>
 #include "../shared/Ath10kControl.hpp"
 
+class Ath10kPMProviderObserver;
 class Ath10kPCIDevice : public IOEthernetController
 {
     OSDeclareDefaultStructors(Ath10kPCIDevice)
@@ -58,6 +60,31 @@ private:
     IOUserClient *_controlOwner=nullptr;
     bool _reprobeRequested=false,_systemSuspended=false;
     bool requestDeviceRestart();
+    friend class Ath10kPMProviderObserver;
+    IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+    IOLock *_pmTraceLock=nullptr;
+    Ath10k::PMTrace _pmTrace{};
+    IONotifier *_pmGeneralNotifier=nullptr;
+    IOService *_pmProviderObserver=nullptr;
+    UInt64 _pmRuntimeSampleAt=0;
+    bool _pmRuntimeSampleDone=false;
+    bool _pmRegistrationSubmitted=false;
+    // Accessed only under the hardware gate (or before registration).
+    bool _pmStopping=false, _pmTeardownSafe=false;
+    static bool pmPropertyPresent(IOService *);
+    bool pmReadyForRuntime();
+    bool pmCanQuiesce();
+    void quarantineRuntimeWithoutMMIO(const char *);
+    bool waitForInitialPower();
+    bool preparePowerTeardown();
+    static IOReturn controlPMTeardown(OSObject *,void *,void *,void *,void *);
+    void pmTraceEvent(Ath10k::PMTraceEvent,UInt32 a=0,UInt32 b=0,UInt32 c=0);
+    void pmTracePublish(IOService *destination,bool previous);
+    void pmTraceSnapshot(Ath10k::PMTraceEvent,IOService *provider);
+    void pmTraceRuntimeSample(UInt64 tickMs);
+    void preparePMObservers();
+    void releasePMObservers();
+    static IOReturn generalPowerObserver(void *,void *,UInt32,IOService *,void *,vm_size_t);
     Ath10k::PowerState _power{};
     // Atomic: 0 active, 1 suspending/suspended, 2 awake but clean restart required,
     // 3 failed transition (latched until a fresh driver instance).

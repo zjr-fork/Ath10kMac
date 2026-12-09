@@ -2,6 +2,7 @@
 #include <cstring>
 #include <cstdint>
 #include "Ath10kPower.hpp"
+#include "Ath10kPMTrace.hpp"
 using IOReturn=int;using vm_size_t=unsigned long;
 constexpr int kIOReturnBadArgument=1,kIOReturnSuccess=0,kIOReturnNotReady=2,kIOReturnError=3;
 constexpr unsigned kIOMessageSystemWillSleep=1,kIOMessageSystemHasPoweredOn=2,kIOMessageSystemWillNotSleep=3,kIOMessageSystemCapabilityChange=4;
@@ -27,7 +28,10 @@ struct Gate{
 };
 class Ath10kPCIDevice{
 public:
+ Ath10k::PMTrace trace;
+ void pmTraceEvent(Ath10k::PMTraceEvent event,UInt32 a=0,UInt32 b=0,UInt32 c=0){trace.add(0,event,a,b,c);}
  Gate loop;Gate *_wmiWorkLoop=&loop;
+ bool _pmStopping=false,_pmTeardownSafe=false;
  Ath10k::PowerState _power{};volatile UInt32 _powerIOBlock=0,_powerRawNotifications=0;
  IONotifier *_powerNotifier=nullptr;bool _systemSuspended=false,_dmaQuarantine=false;
  Ath10kPCIDevice *_pci=this;
@@ -38,6 +42,7 @@ public:
  bool preparePowerNotifications();void releasePowerNotifications();bool powerIOBlocked();bool powerRestartAllowed();
  IOReturn requestPowerEvent(Ath10k::PowerEvent);void publishPowerState();
  static IOReturn controlPowerState(OSObject *,void *,void *,void *,void *);
+ static IOReturn generalPowerObserver(void *,void *,UInt32,IOService *,void *,vm_size_t);
  static IOReturn powerNotification(void *,void *,UInt32,IOService *,void *,vm_size_t);
  template<class... T> void setProperty(T...){}
  void publishWMIRuntimeProperties(){++published;}
@@ -49,8 +54,16 @@ public:
  }
 };
 #include "power_methods.inc"
+#include "pm_observer_method.inc"
 int main(){
  using Ath10k::PowerEvent;
+ // The independent root observer must not dispatch or change another client's ACK.
+ Ath10kPCIDevice observed;IOPowerStateChangeNotification observerNote;observerNote.returnValue=123;
+ assert(observed.generalPowerObserver(&observed,nullptr,kIOMessageSystemWillSleep,nullptr,&observerNote,sizeof(observerNote))==0);
+ assert(observed.generalPowerObserver(&observed,nullptr,kIOMessageSystemHasPoweredOn,nullptr,nullptr,0)==0);
+ assert(observed.trace.generalCalls==2 && observed.trace.priorityCalls==0 && observerNote.returnValue==123);
+ assert(!observed.powerIOBlocked() && !observed.resets && !observed.isolations && !observed._power.sleeps);
+ assert(observed.generalPowerObserver(nullptr,nullptr,kIOMessageSystemWillSleep,nullptr,nullptr,0)==kIOReturnBadArgument);
  Ath10kPCIDevice d;assert(d.preparePowerNotifications() && registrations==1);
  assert(d.preparePowerNotifications() && registrations==1);
  // Priority root notice quiesces while PCI is still on, before acknowledging.
@@ -92,9 +105,9 @@ int main(){
  initial.requestPowerEvent(PowerEvent::SystemWake);initial.requestPowerEvent(PowerEvent::SleepCancelled);
  assert(initial._wmiLive.active && !initial.resets && !initial.powerIOBlocked() && !initial._power.needsRestart);
  // Ambiguous DMA ownership remains a blocker after wake.
- Ath10kPCIDevice fail;fail.resetQuarantines=true;fail.requestPowerEvent(PowerEvent::SystemSleep);
+ Ath10kPCIDevice fail;fail.resetQuarantines=true;assert(fail.requestPowerEvent(PowerEvent::SystemSleep)==kIOReturnError);
  fail.requestPowerEvent(PowerEvent::SystemWake);
- assert(fail._dmaQuarantine && fail.powerIOBlocked() && !strcmp(fail._power.status,"wake-dma-quarantined"));
+ assert(fail._dmaQuarantine && fail.powerIOBlocked() && !strcmp(fail._power.status,"wake-power-transition-failed"));
  // Failed isolation/dispatch does not acknowledge success or permit wake restart.
  Ath10kPCIDevice unsafe;unsafe.resetQuarantines=true;unsafe.canIsolate=false;
  acked=nullptr;note.powerRef=&unsafe;note.returnValue=0;
@@ -119,6 +132,7 @@ int main(){
  };
  notify(2,0,3);notify(1,3,1);notify(2,3,1);
  assert(cap._powerRawNotifications==3 && !cap.resets && !cap.powerIOBlocked());
+ assert(cap.trace.priorityCalls==3 && cap.trace.generalCalls==0 && cap.trace.sequence==6);
  assert(cap._power.deviceOnEvents==0 && cap._power.deviceOffEvents==0);
  assert(cap.powerNotification(&cap,nullptr,kIOMessageSystemCapabilityChange,nullptr,&change,1)==0);
  assert(!cap.resets);

@@ -1,0 +1,112 @@
+kern.boottime: { sec = 1796832283, usec = 920373 } Thu Dec 10 00:04:43 2026
+ProductName:		macOS
+ProductVersion:		15.8.3
+BuildVersion:		24H241
+Ath10kRecoveryPhase = "ready"
+Ath10kRecoveryDetail = "Firmware runtime is active; waiting for app scan/connect"
+Ath10kPowerStatus = "active"
+Ath10kPMGeneralSuppressed = 88
+Ath10kPMCurrentState = 1
+Ath10kPowerSleepCount = 0
+Ath10kPowerCapabilityFrom = 0
+Ath10kPMSnapshotEvent = 8
+Ath10kWMIRuntimePrepared = Yes
+Ath10kPowerLastNotification = 3758097216
+Ath10kPMInitReturned = Yes
+Ath10kPMPriorityRootCalls = 1
+Ath10kBuildTag = "BootFix-B.3b"
+Ath10kPMGeneralObserverRegistered = Yes
+Ath10kDMAQuarantine = No
+Ath10kPMDriverGeneration = 4294968046
+Ath10kPowerNotificationCount = 0
+Ath10kPMEventCount = 121
+Ath10kPowerRawNotificationCount = 1
+Ath10kPMProviderWillChangeCount = 0
+Ath10kPowerCapabilityTo = 15
+Ath10kPowerDeviceOffEvents = 0
+Ath10kPMInitialOnConfirmed = Yes
+Ath10kPMTraceAvailable = Yes
+Ath10kRuntimeArmingResult = 0
+Ath10kPMClamshellCalls = 78
+Ath10kPowerDriverRegistrationResult = 0
+Ath10kPowerNotificationRegistered = Yes
+Ath10kPowerSystemSuspended = No
+Ath10kPMHistoryPublished = Yes
+Ath10kPowerDeviceOn = Yes
+Ath10kPMProviderState = 2
+Ath10kPowerInitialRequestResult = 0
+Ath10kPowerRootSleeping = No
+Ath10kPowerDriverRegistered = Yes
+Ath10kPowerLastDeviceOrdinal = 1
+Ath10kPMProviderInterestRequested = Yes
+Ath10kPowerDMAIsolated = No
+Ath10kPowerRestartRequired = No
+Ath10kPMGeneralRootCalls = 103
+Ath10kPMEventHistory:
+  #002 uptime=3153ms AfterSuperStart: property-self=True property-provider=True self-state=0 provider-state=2
+  #003 uptime=3154ms GeneralRegistration: a=0x1 b=0x0 c=0x0
+  #004 uptime=3154ms ProviderInterest: a=0x8000 b=0x0 c=0x0
+  #023 uptime=17845ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #030 uptime=21937ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #033 uptime=23930ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #034 uptime=23930ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #035 uptime=23930ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #036 uptime=23931ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #037 uptime=23931ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #038 uptime=23931ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #039 uptime=23936ms GeneralRoot: a=0xe0034130 b=0x0 c=0x0
+  #043 uptime=25818ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #044 uptime=25818ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #046 uptime=25818ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #047 uptime=25818ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #048 uptime=25818ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #049 uptime=25818ms GeneralRoot: a=0xe0034110 b=0x0 c=0x0
+  #057 uptime=32630ms BeforeNetworkAttach: property-self=True property-provider=True self-state=0 provider-state=2
+  #058 uptime=32633ms PolicyMakerEnter: a=0x1 b=0x1 c=0x0 (policyMaker-is-self=True nonnull=True)
+  #059 uptime=32633ms RegisterResult: a=0x0 b=0x0 c=0x0
+  #060 uptime=32633ms AfterRegisterRequest: property-self=True property-provider=True self-state=0 provider-state=2
+  #061 uptime=32633ms PolicyMakerReturn: a=0x0 b=0x0 c=0x0 (policyMaker result=success)
+  #062 uptime=32633ms SetStateEnter: a=0x1 b=0x1 c=0x0
+  #063 uptime=32633ms AfterNetworkAttach: property-self=True property-provider=True self-state=0 provider-state=2
+  #064 uptime=32634ms InitialRequestResult: a=0x0 b=0x0 c=0x0
+  #065 uptime=32634ms AfterInitialRequest: property-self=True property-provider=True self-state=0 provider-state=2
+  #066 uptime=32634ms PriorityRoot: a=0xe0000340 b=0x28 c=0x0 (kIOMessageSystemCapabilityChange)
+  #067 uptime=32634ms PriorityCapability: a=0x0 b=0x0 c=0xf
+  #068 uptime=32634ms SetStateReturn: a=0x1 b=0x0 c=0x0
+  #069 uptime=32654ms InitialOnSample: property-self=True property-provider=True self-state=1 provider-state=2
+  #071 uptime=33673ms RuntimeSample: property-self=True property-provider=True self-state=1 provider-state=2
+Ath10kPower2GCommandComplete = Yes
+Ath10kPowerIOBlocked = No
+Ath10kPower5GCommandComplete = Yes
+Ath10kPMStartupHistoryPublished = Yes
+Ath10kPowerDeviceOnEvents = 1
+Ath10kPMProviderInterestFlags = 32768
+Ath10kPowerLastDeviceResult = 0
+Ath10kPMProviderPropertyPresent = Yes
+Ath10kPowerWakeCount = 0
+Ath10kPMPropertyPresent = Yes
+Ath10kPMPolicyMakerCalls = 1
+Ath10kPMAssertionCalls = 10
+Ath10kWMIRuntimeActive = Yes
+Ath10kPMProviderDidChangeCount = 0
+Ath10kPowerCapabilityFlags = 0
+Ath10kPMStartupHistory:
+  #001 uptime=3131ms BeforeSuperStart: property-self=False property-provider=True self-state=unknown provider-state=2
+  #002 uptime=3153ms AfterSuperStart: property-self=True property-provider=True self-state=0 provider-state=2
+  #003 uptime=3154ms GeneralRegistration: a=0x1 b=0x0 c=0x0
+  #004 uptime=3154ms ProviderInterest: a=0x8000 b=0x0 c=0x0
+  #057 uptime=32630ms BeforeNetworkAttach: property-self=True property-provider=True self-state=0 provider-state=2
+  #058 uptime=32633ms PolicyMakerEnter: a=0x1 b=0x1 c=0x0 (policyMaker-is-self=True nonnull=True)
+  #059 uptime=32633ms RegisterResult: a=0x0 b=0x0 c=0x0
+  #060 uptime=32633ms AfterRegisterRequest: property-self=True property-provider=True self-state=0 provider-state=2
+  #061 uptime=32633ms PolicyMakerReturn: a=0x0 b=0x0 c=0x0 (policyMaker result=success)
+  #062 uptime=32633ms SetStateEnter: a=0x1 b=0x1 c=0x0
+  #063 uptime=32633ms AfterNetworkAttach: property-self=True property-provider=True self-state=0 provider-state=2
+  #064 uptime=32634ms InitialRequestResult: a=0x0 b=0x0 c=0x0
+  #065 uptime=32634ms AfterInitialRequest: property-self=True property-provider=True self-state=0 provider-state=2
+  #068 uptime=32634ms SetStateReturn: a=0x1 b=0x0 c=0x0
+  #069 uptime=32654ms InitialOnSample: property-self=True property-provider=True self-state=1 provider-state=2
+  #071 uptime=33673ms RuntimeSample: property-self=True property-provider=True self-state=1 provider-state=2
+Ath10kPMSetStateCalls = 1
+Ath10kPowerCapabilitySleeping = No
+Ath10kPMStartupCount = 16

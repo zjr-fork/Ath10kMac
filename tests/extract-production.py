@@ -47,7 +47,8 @@ end = s.index('bool Ath10kPCIDevice::htcRepostRuntimeReceive(', start)
 power = Path('src/kext/Ath10kPower.cpp').read_text()
 power_methods = power[power.index('bool Ath10kPCIDevice::powerIOBlocked('):power.index('IOReturn Ath10kPCIDevice::powerNotification(')]
 Path(sys.argv[1]).with_name('wmi_runtime_methods.inc').write_text(power_methods + s[start:end])
-Path(sys.argv[1]).with_name('power_methods.inc').write_text(power[power.index('bool Ath10kPCIDevice::preparePowerNotifications('):])
+Path(sys.argv[1]).with_name('power_methods.inc').write_text(power[power.index('bool Ath10kPCIDevice::preparePowerNotifications('):power.index('// B.3a diagnostics.')])
+Path(sys.argv[1]).with_name('pm_observer_method.inc').write_text(power[power.index('IOReturn Ath10kPCIDevice::generalPowerObserver('):power.index('void Ath10kPCIDevice::preparePMObservers(')])
 dma = Path('src/kext/Ath10kDMA.hpp').read_text()
 Path(sys.argv[1]).with_name('dma_methods.inc').write_text(dma[dma.index('class Ath10kDMABuffer'):])
 runtime = Path('src/kext/Ath10kRuntime.cpp').read_text()
@@ -57,3 +58,5 @@ Path(sys.argv[1]).with_name('rx_reserve_methods.inc').write_text(runtime[runtime
 control = Path('src/kext/Ath10kUserClient.cpp').read_text()
 Path(sys.argv[1]).with_name('control_method.inc').write_text(control[control.index('IOReturn Ath10kPCIDevice::controlAction('):])
 Path(sys.argv[1]).with_name('recovery_methods.inc').write_text(control[control.index('bool Ath10kPCIDevice::requestDeviceRestart('):control.index('void Ath10kPCIDevice::closeControl(')])
+
+Path(sys.argv[1]).with_name('pm_registration_methods.inc').write_text(power[power.index('IOReturn Ath10kPCIDevice::registerWithPolicyMaker('):power.index('IOReturn Ath10kPCIDevice::generalPowerObserver(')] + power[power.index('bool Ath10kPCIDevice::pmReadyForRuntime()'):])

@@ -120,8 +120,11 @@ int main(){
     {MaintenanceDriver d;auto &s=d._connection;Ath10k::WMIBSSCache cache;
      UInt8 frame[46]{};frame[0]=0x80;for(unsigned i=0;i<6;++i)frame[10+i]=frame[16+i]=s.bssid[i];
      frame[32]=100;frame[34]=1;frame[36]=0;frame[37]=0;frame[38]=5;frame[39]=4;frame[40]=1;frame[41]=3;
-     Ath10k::recordWMIBSS(cache,frame,44,6,30,0);assert(cache.count==1 && cache.entries[0].timPresent && cache.entries[0].dtimPeriod==3);
-     frame[41]=0;Ath10k::recordWMIBSS(cache,frame,44,6,30,0);assert(cache.malformed==1 && cache.entries[0].dtimPeriod==3);
+     Ath10k::recordWMIBSS(cache,frame,44,6,30,0);assert(cache.count==0 && cache.hiddenDropped==1 && cache.malformed==0);
+     // A visible SSID is required for cache insertion; preserve the valid TIM.
+     frame[37]=1;frame[38]='A';frame[39]=5;frame[40]=4;frame[41]=1;frame[42]=3;
+     Ath10k::recordWMIBSS(cache,frame,45,6,30,0);assert(cache.count==1 && cache.entries[0].timPresent && cache.entries[0].dtimPeriod==3);
+     frame[42]=0;Ath10k::recordWMIBSS(cache,frame,45,6,30,0);assert(cache.malformed==1 && cache.entries[0].dtimPeriod==3);
      s.ap.timPresent=true;s.ap.dtimPeriod=3;s.stage=LinkStage::Start;UInt8 cmd[256]{};
      assert(Ath10k::buildConnectionWMI(cmd,sizeof(cmd),2,s) && Ath10k::wmiReadLE32(cmd+28)==3);d.releaseWMIRuntime();}
     {MaintenanceDriver d;auto &s=d._connection;s.radio.requestedPS=true;d.holdEcho=true;

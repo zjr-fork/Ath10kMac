@@ -11,6 +11,7 @@
 #include "Ath10kHw.hpp"
 #include "Ath10kPerformance.hpp"
 #include "Ath10kPower.hpp"
+#include "Ath10kPMTrace.hpp"
 #include "Ath10kPLL.hpp"
 #include <array>
 #include <vector>
@@ -187,6 +188,12 @@ public:
 public:
 #ifdef ATH10K_WMI_RUNTIME_TEST
     using super=MockService;
+    void pmTraceEvent(Ath10k::PMTraceEvent,UInt32=0,UInt32=0,UInt32=0){}
+    void pmTraceRuntimeSample(UInt64){}
+    bool _pmStopping=false,_pmTeardownSafe=false,pmReady=true;
+    bool pmReadyForRuntime(){return pmReady;}
+    bool pmCanQuiesce(){return true;}
+    void quarantineRuntimeWithoutMMIO(const char *){assert(false);}
     Ath10k::PowerState _power{};
     volatile UInt32 _powerIOBlock=0;
     void *_powerNotifier=nullptr;
@@ -196,8 +203,10 @@ public:
     void publishPowerState();
     static IOReturn controlPowerState(OSObject *,void *,void *,void *,void *);
     const char *serviceRuntime();
-    const char *startRuntimeWorkerIRQ(){return nullptr;}
-    bool prepareRuntimePower(){return true;}
+    const char *armIRQError=nullptr;
+    bool armPowerOK=true;
+    const char *startRuntimeWorkerIRQ(){return armIRQError;}
+    bool prepareRuntimePower(){return armPowerOK;}
     bool finishRuntimePower(){return true;}
     void publishRuntimePower(){}
     const char *idleRuntimePower(bool,bool &asleep){asleep=false;return nullptr;}

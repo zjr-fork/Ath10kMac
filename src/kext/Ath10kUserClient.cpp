@@ -51,6 +51,9 @@ IOReturn Ath10kPCIDevice::newUserClient(task_t task,void *security,UInt32 type,O
 }
 bool Ath10kPCIDevice::requestDeviceRestart(){
  if(_systemSuspended || _reprobeRequested || !_pci || (powerIOBlocked() && !powerRestartAllowed()))return false;
+ // Prepared is not a failed runtime: the deferred worker still owns
+ // initialization. Do not terminate it from a wake/status poll.
+ if(_wmiLive.prepared && !_wmiLive.active)return false;
  if(_wmiLive.active)endWMIRuntime("app-restart-requested");
  if(_dmaQuarantine)return false;
  _reprobeRequested=true;
@@ -119,7 +122,12 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
  o.count=self->_wmiBSS.count;bcopy(s.local,o.local,6);bcopy(s.bssid,o.bssid,6);
  if(s.stage==Ath10k::LinkStage::Disabled)bcopy(self->_wmiInit.mac,o.local,6);
  strlcpy(o.error,s.error,sizeof(o.error));
- if(r.operation==Status)return kIOReturnSuccess;
+ if(r.operation==Status){
+   // ABI 1 Apps already wait on NotReady during boot and wake. Do not
+   // advertise a prepared worker as either active or a failed adapter.
+   if(self->_wmiLive.prepared && !self->_wmiLive.active)return kIOReturnNotReady;
+   return kIOReturnSuccess;
+ }
  if(r.operation==BSS){
    if(r.index>=self->_wmiBSS.count)return reject(kIOReturnNotFound,"bss-index");
   const auto &b=self->_wmiBSS.entries[r.index];o.data[0]=b.ssidLength;o.data[1]=b.privacy;

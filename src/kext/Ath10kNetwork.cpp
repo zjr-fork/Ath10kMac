@@ -59,7 +59,9 @@ IOReturn Ath10kPCIDevice::setMulticastList(IOEthernetAddress *list,UInt32 count)
 }
 IOReturn Ath10kPCIDevice::enable(IONetworkInterface *)
 {
-    if(!_wmiLive.active)return kIOReturnNotReady;
+    // Interface attach may enable the host queue before runtime arming.
+    // Record that intent, but networkLink still requires active runtime.
+    if(!_wmiLive.prepared && !_wmiLive.active)return kIOReturnNotReady;
     _networkEnabled=true;
     if(_connection.stage==Ath10k::LinkStage::Connected && (!_connection.secure || _connection.portAuthorized))networkLink(true);
     return kIOReturnSuccess;
@@ -80,9 +82,9 @@ void Ath10kPCIDevice::networkLink(bool up)
 }
 bool Ath10kPCIDevice::prepareNetwork()
 {
-    if(!_wmiInit.ready || !_wmiLive.active){
-        ATH10K_LOG_ERROR("net","prepare-failed reason=runtime-not-ready init-ready=%u runtime-active=%u",
-            _wmiInit.ready,_wmiLive.active);
+    if(!_wmiInit.ready || !_wmiLive.prepared){
+        ATH10K_LOG_ERROR("net","prepare-failed reason=runtime-not-ready init-ready=%u runtime-prepared=%u",
+            _wmiInit.ready,_wmiLive.prepared);
         return false;
     }
     if(!prepareRXReserve()){
@@ -138,7 +140,7 @@ bool Ath10kPCIDevice::prepareNetwork()
             }
         }
     }
-    const bool attached=attachInterface(&_networkInterface);
+    const bool attached=attachInterface(&_networkInterface,false);
     if(!attached)ATH10K_LOG_ERROR("net","prepare-failed reason=attach-interface");
     return attached;
 }

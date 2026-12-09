@@ -50,6 +50,13 @@ echo 'Recovery/Info API regression passed (actual methods, host mocks; native te
     -I"$test_tmp_dir" -Isrc/kext tests/test_power.cpp -o "$test_tmp_dir/power"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/power"
 echo 'Power notification/gate regression passed (actual methods, sleep before PCI off, both wake orders, duplicate events, cancellation, quarantine and notifier removal).'
+"${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -Isrc/kext tests/test_pm_trace.cpp -o "$test_tmp_dir/pm-trace"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/pm-trace"
+"${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$test_tmp_dir" -Isrc/kext tests/test_pm_registration.cpp -o "$test_tmp_dir/pm-registration"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/pm-registration"
+
 
 for target in runtime_irq rx_reserve dma_policy rx_rate irq_fallback target_init_irq pll pll_memory; do
     "${CXX:-c++}" -std=c++17 -O2 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined \

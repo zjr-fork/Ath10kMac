@@ -21,16 +21,42 @@ class BootFixTests(unittest.TestCase):
         self.assertIn('return false;', body[:body.index('clearTargetProbeState();')])
 
     def test_build_tag_is_visible_without_abi_version_change(self):
-        self.assertIn('setProperty("Ath10kBuildTag", "BootFix-B.1")', SOURCE)
-        self.assertIn('start v1.0.0 (BootFix-B.1;', SOURCE)
+        self.assertIn('setProperty("Ath10kBuildTag", "BootFix-B.3b")', SOURCE)
+        self.assertIn('start v1.0.0 (BootFix-B.3b;', SOURCE)
 
     def test_pm_tree_and_registration_order(self):
-        body = SOURCE.split('if (_wmiLive.active && _wmiWorkLoop) {', 1)[1].split('if (_wmiLive.active && !_dmaQuarantine)', 1)[0]
-        self.assertLess(body.index('PMinit();'), body.index('_pci->joinPMtree(this);'))
-        self.assertLess(body.index('_pci->joinPMtree(this);'), body.index('registerPowerDriver(this, states, 2)'))
-        self.assertIn('kIOPMDeviceUsable,kIOPMPowerOn,kIOPMPowerOn', body)
-        self.assertIn('if(requested!=kIOReturnSuccess)', body)
-        self.assertIn('powerIOBlocked()) return kIOReturnNotReady;', SOURCE)
+        body = SOURCE.split('if (_wmiLive.prepared && _wmiWorkLoop && prerequisitesReady && !powerIOBlocked()) {', 1)[1].split('if (!_wmiLive.active && !powerIOBlocked())', 1)[0]
+        self.assertNotIn('PMinit();', SOURCE)
+        self.assertNotIn('joinPMtree(this);', SOURCE)
+        self.assertNotIn('registerPowerDriver(', SOURCE)
+        self.assertIn('waitForInitialPower()', SOURCE)
+        self.assertLess(SOURCE.index('waitForInitialPower()'),SOURCE.index('armingResult = _wmiWorkLoop->runAction'))
+        self.assertIn('armingResult = _wmiWorkLoop->runAction(controlWMIRuntime, this);', body)
+        self.assertIn('if (armingResult != kIOReturnSuccess)', body)
+
+    def test_no_synchronous_probe_fallback(self):
+        body = SOURCE.split('bool Ath10kPCIDevice::start(IOService *provider)',1)[1].split('void Ath10kPCIDevice::deferredProbeCall',1)[0]
+        self.assertLess(body.index('thread_call_allocate_with_priority'), body.index('_pci->setBusMasterEnable(true)'))
+        self.assertLess(body.index('if (!_deferredProbeCall)'), body.index('registerService();'))
+        self.assertNotIn('runDeferredProbe();',body)
+        self.assertIn('cancelDeferredProbe();',body)
+
+    def test_active_only_after_arming(self):
+        prepare = SOURCE.split('bool Ath10kPCIDevice::prepareWMIRuntime()',1)[1].split('IOReturn Ath10kPCIDevice::controlWMIRuntime',1)[0]
+        self.assertIn('_wmiLive.prepared=true;',prepare)
+        self.assertNotIn('_wmiLive.active=true;',prepare)
+        arm = SOURCE.split('IOReturn Ath10kPCIDevice::controlWMIRuntime',1)[1].split('const char *Ath10kPCIDevice::serviceRuntime',1)[0]
+        self.assertLess(arm.index('setTimeoutMS(10)'),arm.index('_wmiLive.active=true;'))
+        self.assertLess(arm.index('prepareRuntimePower()'),arm.index('_wmiLive.active=true;'))
+        self.assertLess(arm.index('startRuntimeWorkerIRQ()'),arm.index('_wmiLive.active=true;'))
+        self.assertLess(arm.index('_wmiLive.active=true;'),arm.index('"Ath10kRecoveryPhase", "ready"'))
+
+    def test_release_requires_host_regressions(self):
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/ath10kmac-release.yml').read_text()
+        self.assertIn('needs: host-regression',workflow)
+        self.assertIn('run: sh tests/run-tests.sh',workflow)
+        self.assertIn('run: sh tests/run-maintenance-tests.sh',workflow)
+        self.assertIn('needs: build',workflow)
 
     def test_runtime_irq_handoff_state_is_published(self):
         self.assertIn('setProperty("Ath10kBootstrapIRQEnabled",_irqEnabled)', SOURCE)

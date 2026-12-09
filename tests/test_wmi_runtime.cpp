@@ -12,9 +12,9 @@ static void live(InitDriver &d) {
         assert(ring[ce==1?d._runtimeRxSlot:d._wmi.slot].nbytes==0);
     }
     assert(d.prepareWMIRuntime());
-    assert(!d._wmiTimer->armed && d._wmiLive.active);
+    assert(!d._wmiTimer->armed && d._wmiLive.prepared && !d._wmiLive.active);
     assert(d._wmiWorkLoop->runAction(Ath10kPCIDevice::controlWMIRuntime,&d)==0);
-    assert(d._wmiTimer->armed);
+    assert(d._wmiTimer->armed && d._wmiLive.active);
 }
 int main() {
     // Exact ordering from the hardware: READY, DIAG, PKGID, then CE1 credit
@@ -50,6 +50,43 @@ int main() {
             assert(handoff._wmiLive.rxCount==1 && handoff._wmi.credits.available==2);
         }
         handoff.releaseWMIRuntime();
+    }
+    // Registration submission alone is insufficient to arm a runtime.
+    {InitDriver p;p.bootstrap();assert(p.runWMIInit() && p.prepareWMIRuntime());
+     p.pmReady=false;
+     assert(p._wmiWorkLoop->runAction(Ath10kPCIDevice::controlWMIRuntime,&p)==kIOReturnNotReady);
+     assert(!p._wmiLive.active && !p._wmiTimer->armed);
+     p.pmReady=true;
+     assert(p._wmiWorkLoop->runAction(Ath10kPCIDevice::controlWMIRuntime,&p)==0);
+     assert(p._wmiLive.active);p.releaseWMIRuntime();}
+    // Invalid ordinals/foreign policy objects must not be treated as ON.
+    {InitDriver p;p.bootstrap();assert(p.runWMIInit() && p.prepareWMIRuntime());
+     assert(p.setPowerState(2,&p)==Ath10k::kPowerFailureAckTimeoutUS);
+     assert(p.setPowerState(1,nullptr)==Ath10k::kPowerFailureAckTimeoutUS);
+     assert(!p._power.deviceOnEvents && !p._power.deviceOffEvents && !p.resets);
+     assert(p.setPowerState(1,&p)==0 && p._power.deviceOnEvents==1 && !p.resets);
+     p.releaseWMIRuntime();}
+    // Prepared resources must be cleaned even if the worker never starts.
+    {InitDriver p;p.bootstrap();assert(p.runWMIInit() && p.prepareWMIRuntime());
+     assert(p._wmiLive.prepared && !p._wmiLive.active);
+     p._powerIOBlock=1;
+     assert(p._wmiWorkLoop->runAction(Ath10kPCIDevice::controlWMIRuntime,&p)==kIOReturnNotReady);
+     assert(!p._wmiLive.active && !p._wmiTimer->armed && p.resets==0);
+     p._powerIOBlock=0;p.releaseWMIRuntime();assert(!p._wmiLive.prepared && p.resets==1);}
+    {InitDriver p;p.bootstrap();assert(p.runWMIInit() && p.prepareWMIRuntime());
+     IOTimerEventSource::scheduleFail=true;
+     assert(p._wmiWorkLoop->runAction(Ath10kPCIDevice::controlWMIRuntime,&p)==kIOReturnError);
+     IOTimerEventSource::scheduleFail=false;
+     assert(!p._wmiLive.prepared && !p._wmiLive.active && p.resets==1);p.releaseWMIRuntime();assert(p.resets==1);}
+    {InitDriver p;p.bootstrap();assert(p.runWMIInit() && p.prepareWMIRuntime());
+     assert(p.setPowerState(0,&p)==0);assert(!p._wmiLive.prepared && !p._wmiLive.active && p.resets==1);
+     p.releaseWMIRuntime();assert(p.resets==1);}
+    for(bool failIRQ:{false,true}){
+        InitDriver p;p.bootstrap();assert(p.runWMIInit() && p.prepareWMIRuntime());
+        p.armPowerOK=failIRQ;p.armIRQError=failIRQ?"mock-irq-failed":nullptr;
+        assert(p._wmiWorkLoop->runAction(Ath10kPCIDevice::controlWMIRuntime,&p)==kIOReturnError);
+        assert(!p._wmiLive.prepared && !p._wmiLive.active && !p._wmiTimer->armed && p.resets==1);
+        p.releaseWMIRuntime();assert(p.resets==1);
     }
     InitDriver d;live(d);
     for(unsigned i=0;i<200;++i)assert(!d.drainWMIRuntime());

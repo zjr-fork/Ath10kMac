@@ -1,0 +1,16 @@
+# BootFix-B.3a.1 — PM diagnostic retention
+
+Base: BootFix-B.3a, no hardware behavior changes intended. B.3a was loaded on QCA9377, macOS 15.8.3 (24H241), Darwin 24.6.0. The driver reported 126 events, 106 general root callbacks, 1 priority root callback, 2 provider will-change and 2 did-change callbacks, 1 policy-maker callback and 0 setPowerState callbacks. The delayed sample reported no self PM property and provider ordinal 2. All 32 recent records were general root messages; the subsequent Unified Logging query returned no event rows. Neither missing logs nor absent PM property alone proves why registration is abnormal.
+
+## Changes
+
+- Retain the first occurrence of each startup milestone in a separate fixed-size, pointer-free array (maximum 32 records, currently 16 eligible event IDs). Includes before/after superclass start, network attach, PMinit, join, registration results, initial request, policy-maker enter/return, observer registration/interest, and runtime sample. First occurrences are retained in sequence order; this is not a complete startup trace. Runtime traffic cannot overwrite it.
+- Keep the recent 32-record ring for all events except the two observed high-frequency general root messages: 0xe0034100 (clamshell state/strategy change) and 0xe0034150 (driver assertions changed). Both still increment total sequence and general counts, with separate suppressed/per-message counters. Sequence gaps are expected. Do not suppress unknown or sleep/wake messages. Suppressed messages no longer allocate/publish history blobs or emit IOLog; counter property writes remain.
+- Publish `Ath10kPMStartupHistory`, `Ath10kPMStartupCount`, `Ath10kPMStartupHistoryPublished`, `Ath10kPMGeneralSuppressed`, `Ath10kPMClamshellCalls`, `Ath10kPMAssertionCalls` (last two appear after the first suppressed message). Save previous startup history on the PCI provider when the existing stop/free handoff runs. Neither history survives reboot; provider recreation can lose previous history.
+- Add event 24 AfterRegisterRequest and event 25 AfterInitialRequest, sampled immediately after those requests return, not proof of asynchronous PM completion. Existing event 8 remains a delayed runtime sample. Preserve the original record format.
+- Integrate corrected `scripts/pm-trace.py`: anchored property matching, unknown state normalization, both history types, message names and policy-maker result decoding.
+- Build tag B.3a.1. No changes to the power state table, actual PM registration order, callback handling, DMA/IRQ algorithms, firmware, App or SDK.
+
+## Hardware validation
+
+If the current B.3a boot still has early messages in `sudo dmesg`, save those before replacing the kext. Otherwise use B.3a.1. Preserve known bootable B.2 EFI/kext backup. Build with `make clean && make -j2 kext`, replace only the kext and reboot. Run `python3 scripts/pm-trace.py | tee pm-before-B3a1.txt` after Runtime is active. Return the full startup history, recent history, counters, and build tag. Do not deliberately sleep until the startup data has been reviewed. If B.3a.1 does not boot, revert to B.2. The diagnostic changes do not solve the known DMA safety risk and do not establish that PM callbacks are correctly registered. No new PM control path was enabled.

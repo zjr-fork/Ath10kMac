@@ -20,7 +20,7 @@ public:
  bool _systemSuspended=false,_reprobeRequested=false,_dmaQuarantine=false,inactive=false;
  MockProvider provider;MockProvider *_pci=&provider;bool terminateOK=true,resetQuarantines=false;unsigned resets=0,terminations=0,options=0,refs=1;
  Gate gate;Gate *_wmiWorkLoop=&gate;
- struct {bool active=true;} _wmiLive;
+ struct {bool active=true,prepared=false;} _wmiLive;
  Ath10k::WMIScanState _wmiScan{};Ath10k::ConnectionState _connection{};
  Ath10k::RegulatoryPolicy _regulatory{};
  unsigned powerBlock=0;bool powerIOBlocked(){return powerBlock!=0;}bool powerRestartAllowed(){return powerBlock==2;}
@@ -38,6 +38,8 @@ public:
 int main(){
  AthControl::Request request{};request.operation=AthControl::Restart;AthControl::Response response{};IOUserClient client;
  auto restart=[&](Ath10kPCIDevice &d){return d.controlRequest(&client,&request,&response);};
+ Ath10kPCIDevice preparing;preparing._wmiLive.active=false;preparing._wmiLive.prepared=true;
+ assert(restart(preparing)==kIOReturnNotReady && !preparing.resets && !preparing.terminations);
  Ath10kPCIDevice asleep;asleep._systemSuspended=true;assert(restart(asleep)==kIOReturnNotReady && !asleep.resets && !asleep.terminations);
  Ath10kPCIDevice waiting;waiting.powerBlock=1;assert(restart(waiting)==kIOReturnNotReady && !waiting.resets && !waiting.terminations);
  Ath10kPCIDevice woke;woke.powerBlock=2;woke._power.needsRestart=true;assert(restart(woke)==0 && woke.terminations==1);

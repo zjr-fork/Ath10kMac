@@ -16,7 +16,7 @@ class Ath10kPCIDevice:public OSObject {
 public:
  Ath10k::ConnectionState _connection{};Ath10k::WMIBSSCache _wmiBSS{};
  Ath10k::RegulatoryPolicy _regulatory{};
- struct {bool active=true;} _wmiLive;
+ struct {bool active=true,prepared=false;} _wmiLive;
  Ath10k::WMIScanState _wmiScan{};
  Ath10k::WMIInitState _wmiEvents{};
  struct {UInt8 mac[6]{2,1,2,3,4,5};UInt32 requestedChainMask=3;} _wmiInit;
@@ -89,6 +89,10 @@ int main(){
  q.length=0;q.index=1;assert(invoke(Info)==kIOReturnBadArgument);assert(invoke(Restart)==kIOReturnBadArgument);
  q.index=0;x.blocked=true;assert(invoke(Status)==0);assert(invoke(Scan)==kIOReturnNotReady);
  assert(invoke(WiFiEnabled)==kIOReturnNotReady && x._networkEnabled);
+ x.blocked=false;x._wmiLive.active=false;x._wmiLive.prepared=true;
+ assert(invoke(Status)==kIOReturnNotReady && !(out.flags&1u));
+ assert(invoke(Info)==0 && invoke(Scan)==kIOReturnNotReady);
+ x._wmiLive.prepared=false;assert(invoke(Status)==0 && !(out.flags&1u));
  }
  using namespace AthControl;
  Ath10kPCIDevice d;IOUserClient a,b;Request r{};Response o{};

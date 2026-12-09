@@ -4,6 +4,8 @@
 
 ## 中文
 
+当前候选版：**BootFix-B.3a.1**（1.0.0 / ABI 1），修订 PM 诊断记录保留策略。见 [BOOTFIX-B.3a.1.md](BOOTFIX-B.3a.1.md)。B.3a 已在 QCA9377 真机构建、启动并取得 PM 观察器记录，但实际 PM 注册和睡眠转换仍未证实；B.3a.1 待真机验证。
+
 ### 概述
 
 Ath10kMac 是一个实验性的 macOS 内核扩展（kext），面向 Intel x86_64 Mac 与黑苹果（Hackintosh）系统上的 Qualcomm Atheros Wi-Fi 网卡。它是 [jonasw8/Ath10kMac](https://github.com/jonasw8/Ath10kMac) 的社区分支。
@@ -245,6 +247,8 @@ MacKernelSDK 以 Git 子模块形式包含，并保留其上游项目提供的�
 本分支基于 [jonasw8/Ath10kMac](https://github.com/jonasw8/Ath10kMac) 以及项目已致谢的更广泛社区工作。组件许可、来源与详细致谢见源码文件与 firmware 目录。
 
 ## English
+
+Current candidate: **BootFix-B.3a.1** (1.0.0 / ABI 1), PM diagnostic retention only. See [BOOTFIX-B.3a.1.md](BOOTFIX-B.3a.1.md). B.3a built and booted on QCA9377 and produced observer records; actual PM registration and sleep transitions remain unverified. B.3a.1 hardware validation is pending.
 
 ### Overview
 

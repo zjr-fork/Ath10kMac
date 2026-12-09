@@ -418,7 +418,7 @@ inline bool buildWMIScan(UInt8 *f, UInt32 capacity, UInt8 endpoint,UInt32 id=kWM
 struct WMIRuntimeState {
     UInt64 lastMaintenanceMs=0,nextHealthLogMs=0;
     UInt32 pollIntervalMs=10;
-    bool attempted = false, active = false;
+    bool attempted = false, prepared = false, active = false;
     UInt32 rawCount = 0, rawCE1 = 0, rawCE2 = 0, rawMgmt = 0, rejected = 0;
     UInt32 polls = 0, rxCount = 0, budgetHits = 0, lastEventId = 0, lastBytes = 0;
     const char *status = "not-run";
