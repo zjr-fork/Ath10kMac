@@ -8,6 +8,23 @@ struct Request {
  uint32_t version=AthControl::version,operation=0,index=0,length=0;
  uint8_t data[512]{};
 };
+// Validate wire shape without accessing data beyond the declared length.
+// Keep ABI 1 and ignore bytes beyond length (legacy callers may reuse buffers).
+inline bool validRequestShape(const Request &r){
+ if(r.version!=version || r.length>sizeof(r.data))return false;
+ switch(r.operation){
+ case Status: case Info: case Restart: case ReceiveEAPOL: case Authorize:
+ case Abort: case Disconnect: case Cancel:
+  return r.index==0 && r.length==0;
+ case BSS: return r.length==0;
+ case Scan: return r.index<=2 && (r.length==0 || (r.index!=1 && r.length==2));
+ case Connect: return r.index<=1 && r.length>=9 && r.length<=40;
+ case SecurityHold: case RadioOptions: case WiFiEnabled: return r.index<=1 && r.length==0;
+ case SendEAPOL: return r.index==0 && r.length>=18;
+ case InstallKeys: case RekeyGroup: case RekeyPair: return r.index==0 && r.length==56;
+ default: return false;
+ }
+}
 struct Response {
  uint32_t version=AthControl::version,stage=0,phase=0,flags=0,count=0,length=0;
  uint8_t local[6]{},bssid[6]{};

@@ -59,14 +59,16 @@ private:
     bool _reprobeRequested=false,_systemSuspended=false;
     bool requestDeviceRestart();
     Ath10k::PowerState _power{};
-    // Atomic: 0 active, 1 suspending/suspended, 2 awake but clean restart required.
+    // Atomic: 0 active, 1 suspending/suspended, 2 awake but clean restart required,
+    // 3 failed transition (latched until a fresh driver instance).
     volatile UInt32 _powerIOBlock=0;
+    volatile UInt32 _powerRawNotifications=0;
     IONotifier *_powerNotifier=nullptr;
     bool preparePowerNotifications();
     void releasePowerNotifications();
     bool powerIOBlocked();
     bool powerRestartAllowed();
-    void requestPowerEvent(Ath10k::PowerEvent);
+    IOReturn requestPowerEvent(Ath10k::PowerEvent);
     void publishPowerState();
     static IOReturn controlPowerState(OSObject *,void *,void *,void *,void *);
     static IOReturn powerNotification(void *,void *,UInt32,IOService *,void *,vm_size_t);
@@ -108,7 +110,7 @@ private:
     bool _dataTXStalled=false;
     void networkLink(bool);
     void publishConnection();
-    void deliverNetworkRX(const UInt8 *,UInt8,UInt16,UInt16 indicatedLength=0,UInt32 availableBytes=2048);
+    void deliverNetworkRX(const UInt8 *,UInt8,UInt16,UInt16 indicatedLength=0,UInt32 availableBytes=2048,bool discardFlagSource=false);
     const char *serviceConnection(UInt64);
     const char *serviceDisconnect(UInt64);
     const char *serviceChannelSwitch(UInt64);
@@ -129,7 +131,7 @@ private:
     Ath10kDMABuffer _connectionCommand{},_packetBuffer{},_packetCommand{},_packetFragments{};
     bool identifyDevice();
     bool prepareDeviceDMAMapper();
-    bool stopDMAForRelease();
+    bool stopDMAForRelease(bool forceIsolation=false);
     void releaseDeviceDMAMapper();
     bool mapBAR0();
     void unmapBAR0();
@@ -187,6 +189,7 @@ private:
     const char *serviceRuntime();
     const char *startRuntimeWorkerIRQ();
     void stopRuntimeWorkerIRQ();
+    bool runtimeIRQMaskFailure();
     bool maskRuntimeWorkerIRQ();
     bool unmaskRuntimeWorkerIRQ();
     bool maskRuntimeWorkerIRQLocked();

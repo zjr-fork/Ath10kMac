@@ -112,7 +112,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
         r.operation,static_cast<unsigned>(code),reason,static_cast<UInt32>(s.stage),s.securityPhase);
     return code;
   };
-  if(r.version!=version || r.length>512 || r.operation>WiFiEnabled)
+  if(!validRequestShape(r))
     return reject(kIOReturnBadArgument,"request-invalid");
  bzero(&o,sizeof(o));o.version=version;o.stage=static_cast<UInt32>(s.stage);o.phase=s.securityPhase;
  o.flags=128|512|2048|(self->_networkEnabled?1024:0)|((self->_wmiScan.attempted && !self->_wmiScan.completed)?256:0)|(s.disconnect!=Ath10k::DisconnectStage::None?64:0)|(self->_wmiLive.active?1:0)|(self->_wmiScan.completed?2:0)|(self->_networkLinkUp?4:0)|(s.txOwned?8:0)|(s.secure?16:0)|(s.eapolTxFailed?32:0);
@@ -134,6 +134,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
    if(self->_controlOwner && self->_controlOwner!=who)return reject(kIOReturnNotPermitted,"restart-owner");
   return self->requestDeviceRestart()?kIOReturnSuccess:kIOReturnNotReady;
  }
+  if(self->powerIOBlocked())return reject(kIOReturnNotReady,"power-blocked");
   if(!self->_wmiLive.active)return reject(kIOReturnNotReady,"runtime-inactive");
   if(s.disconnect!=Ath10k::DisconnectStage::None)return reject(kIOReturnBusy,"disconnect-active");
  if(r.operation==WiFiEnabled){

@@ -19,6 +19,20 @@ static void ethernet(UInt8 *d,const ConnectionState &s,UInt16 seq=1,UInt64 pn=0)
 static RXBatch batch(ConnectionState &s,UInt16 seq,UInt64 pn=0){
     UInt8 d[2048];ethernet(d,s,seq,pn);RXBatch b;assert(appendRXBatch(s,b,d,sizeof(d),1,7));return b;
 }
+static void firmwareDiscard(){
+    auto s=connected();UInt8 d[2048];ethernet(d,s,1);RXBatch b;
+    assert(!appendRXBatch(s,b,d,sizeof(d),8,7,0,true));
+    assert(b.failed && s.rxDropped==1);
+    assert(s.rxReasons[ConnectionState::FirmwareDiscard]==1);
+    assert(s.rxReasons[ConnectionState::Status]==0);
+    b.reset();assert(!appendRXBatch(s,b,d,sizeof(d),2,7));
+    assert(s.rxReasons[ConnectionState::Status]==1);
+    // RX_IND status 8 is not proof of the descriptor discard flag.
+    b.reset();assert(!appendRXBatch(s,b,d,sizeof(d),8,7));
+    assert(s.rxDropped==3 && s.rxReasons[ConnectionState::Status]==2);
+    resetDisconnected(s);
+    assert(s.rxReasons[ConnectionState::FirmwareDiscard]==1 && s.rxReasons[ConnectionState::Status]==2);
+}
 static void aggregate(){
     auto s=connected();s.secure=true;s.securityPhase=5;UInt8 d[2048];ethernet(d,s,10,5);
     UInt8 *p=d+300;d[260]=0x80;
@@ -116,6 +130,10 @@ static void fragments(){
     assert(acceptSecureRX(s,b.descriptor,b.data,15) && s.pairPN[0]==15);
 }
 static void negotiation(){
+    assert(vhtBasicRequiredNSS(0xfffa)==2);
+    assert(vhtBasicRequiredNSS(0xfffc)==1);
+    assert(vhtBasicRequiredNSS(0xffff)==0);
+    assert(vhtBasicRequiredNSS(0)==1);
     auto s=connected();s.operatingChannel=36;s.rfChains=2;s.firmwareHT=1|2|0x800;s.firmwareVHT=1<<5;
     auto &a=s.ap;a.htPresent=a.htOperation=a.wmmPresent=a.vhtPresent=a.vhtOperation=true;
     htcWriteLE16(a.ht,0x6e);a.ht[3]=a.ht[4]=255;a.htOp[0]=36;a.htOp[1]=5;
@@ -130,6 +148,9 @@ static void negotiation(){
     a.vhtOp[1]=58;negotiateHighThroughput(s);assert(s.width==40 && s.centerChannel==38); // DFS segment rejected
     a.vhtOp[0]=0;a.htOp[1]=0;negotiateHighThroughput(s);assert(s.width==20 && s.vhtMap==0xfffa && peerRateSet(s,2,20).rx==0xfff5);
     s.rfChains=1;negotiateHighThroughput(s);assert(s.nss==1 && s.vhtMap==0xfffe && peerRateSet(s,1,20).rx==0xfffd);
+    htcWriteLE16(a.vhtOp+3,0xfffa);negotiateHighThroughput(s);
+    assert(!s.vhtEnabled && !strcmp(s.phyReason,"vht-basic-requires-more-streams"));
+    htcWriteLE16(a.vhtOp+3,0xfffc);negotiateHighThroughput(s);
     s.firmwareHT=1;s.firmwareVHT=0;negotiateHighThroughput(s);assert(!s.shortGI);
     // HT40 follows a valid AP secondary channel in the same allowed band.
     s.operatingChannel=6;a.htOp[1]=5;negotiateHighThroughput(s);assert(s.htEnabled && !s.vhtEnabled && s.width==40 && s.centerChannel==8);
@@ -144,4 +165,4 @@ static void fragmentIndication(){
     f[8]=0x10;f[16]=0;f[2]=8;assert(!parseHTTSetup(f,16,1,credits,rx) && rx.pendingMPDUs==before && rx.pnIndications==1);
     f[8]=0x11;assert(parseHTTSetup(f,16,1,credits,rx));
 }
-int main(){aggregate();reorder();fragments();negotiation();fragmentIndication();}
+int main(){firmwareDiscard();aggregate();reorder();fragments();negotiation();fragmentIndication();}

@@ -220,3 +220,5 @@
 "wpa2-handshake-timeout" = "WPA2 握手超时。";
 "management-response-timeout" = "管理帧响应超时。";
 "ap-power-constraint-forbids-tx" = "接入点功率限制禁止发送。";
+
+"Wake scan failed. Scan again to retry." = "唤醒后的扫描失败，请再次扫描重试。";

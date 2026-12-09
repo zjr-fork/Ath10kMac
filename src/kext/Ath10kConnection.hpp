@@ -156,7 +156,7 @@ struct ConnectionState {
     bool dataStallArmed=false,dataPauseArmed=false;
     DataTxSlot dataTX[kDataTxSlots]{};
     UInt32 dataPending=0,dataWrite=0,dataRead=0,dataHigh=0,dataStalls=0;
-    UInt32 stallManagement=0,stallFirmwarePause=0,stallSlots=0;
+    UInt32 stallManagement=0,stallFirmwarePause=0,stallSlots=0,stallOther=0;
     UInt32 dataCompleted=0,dataNoAck=0,dataDiscard=0;
     UInt64 txBytes=0,rxBytes=0,dataLatencyMs=0,dataLatencyMaxMs=0;
     DisconnectStage disconnect=DisconnectStage::None;
@@ -221,11 +221,18 @@ struct ConnectionState {
     UInt32 txPackets=0,txErrors=0,rxPackets=0,rxDropped=0;
     UInt32 rxAmsduSubframes=0,rxChainedBuffers=0,rxChainDrops=0;
     enum RxDrop : UInt32 { Status,Integrity,Length,Peer,Decap,Aggregate,Security,
-        Replay,Key,Plaintext,Allocation,Port,EAPOL,Fragment,Duplicate,DropCount };
+        Replay,Key,Plaintext,Allocation,Port,EAPOL,Fragment,Duplicate,FirmwareDiscard,DropCount };
     UInt32 rxReasons[DropCount]{};RxDrop rxLastReason=Status;
     RXSecurityDiagnostics rxSecurity{};
     const char *error="none";
 };
+enum class DataTxStallReason : UInt8 { Management,FirmwarePause,Slots,Other };
+inline DataTxStallReason dataTXStallReason(const ConnectionState &s){
+    if(s.txOwned || s.eapolPause || !s.portAuthorized)return DataTxStallReason::Management;
+    if(s.txPauseMask)return DataTxStallReason::FirmwarePause;
+    if(s.dataPending>=kDataTxSlots)return DataTxStallReason::Slots;
+    return DataTxStallReason::Other;
+}
 // Keep the producer and the worker's queue-resume decision in agreement.
 inline bool dataTXBlocked(const ConnectionState &s){
     return s.stage!=LinkStage::Connected || !s.portAuthorized || s.cancelRequested ||
@@ -323,6 +330,12 @@ inline bool supportedLegacyRate(UInt8 value,bool five) {
 static_assert(ATH10K_MAX_WIDTH==20 || ATH10K_MAX_WIDTH==40 || ATH10K_MAX_WIDTH==80,"width must be 20, 40 or 80");
 static_assert(ATH10K_MAX_NSS>=1 && ATH10K_MAX_NSS<=2,"QCA6174 supports at most 2SS");
 inline bool homeChannelAllowed(UInt32 c){return channelCanConnect(c);}
+inline UInt32 vhtBasicRequiredNSS(UInt16 basic){
+    if(!basic)return 1; // Legacy zero-map compatibility baseline.
+    UInt32 required=0;
+    for(UInt32 n=0;n<8;++n)if(((basic>>(2*n))&3)!=3)required=n+1;
+    return required;
+}
 inline UInt16 intersectVHTMap(UInt16 a,UInt16 b){
     UInt16 result=0;for(UInt32 n=0;n<8;++n){UInt16 x=(a>>(2*n))&3,y=(b>>(2*n))&3;
         result=static_cast<UInt16>(result|((x==3 || y==3?3:(x<y?x:y))<<(2*n)));}return result;
@@ -425,10 +438,12 @@ inline void negotiateHighThroughput(ConnectionState &s){
             const UInt8 required=(basic>>(2*n))&3;
             if(required==3)continue;
             const UInt8 apRx=(rx>>(2*n))&3,apTx=(tx>>(2*n))&3;
-            if(n>=streams || apRx==3 || apTx==3)return;
+            if(n>=streams){s.phyReason="vht-basic-requires-more-streams";return;}
+            if(apRx==3 || apTx==3){s.phyReason="vht-basic-ap-map-invalid";return;}
             const UInt8 available=apRx<apTx?apRx:apTx;
             const UInt8 local=(commonMap>>(2*n))&3;
-            if(local==3 || required>available || required>local)return;
+            if(required>available){s.phyReason="vht-basic-ap-mcs-insufficient";return;}
+            if(local==3 || required>local){s.phyReason="vht-basic-local-mcs-insufficient";return;}
         }
     }
     s.width=vhtWidth;s.centerChannel=vhtCenter;

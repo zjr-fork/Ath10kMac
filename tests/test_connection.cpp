@@ -834,7 +834,8 @@ static void htTests(){
     assert(!strcmp(s.phyReason,"ap-missing-vht-capability") && !s.vhtEnabled);
     s.ap.vhtPresent=true;s.ap.vhtOperation=false;Ath10k::negotiateHighThroughput(s);
     assert(!strcmp(s.phyReason,"ap-missing-vht-operation"));s.ap.vhtOperation=true;
-    s.ap.vhtOp[3]=0xf8;Ath10k::negotiateHighThroughput(s);assert(s.htEnabled && !s.vhtEnabled); // AP requires two streams
+    s.ap.vhtOp[3]=0xf8;Ath10k::negotiateHighThroughput(s);
+    assert(s.htEnabled && !s.vhtEnabled && !strcmp(s.phyReason,"vht-basic-requires-more-streams")); // AP requires two streams
     s.ap.htOp[7]=1;Ath10k::negotiateHighThroughput(s);assert(!s.htEnabled);
     // Production beacon parser: bounded HT/VHT and EDCA data, duplicate rejection.
     Ath10k::WMIBSSCache cache{};std::vector<UInt8> beacon(36);beacon[0]=0x80;beacon[16]=2;beacon[32]=100;beacon[34]=1;

@@ -7,7 +7,7 @@ static constexpr UInt32 kMSIMessageControlOffset=2;
 // DMA setup and firmware operations mocked. This is not a hardware boot test.
 struct ResetDriver:Ath10kPCIDevice {
     std::vector<std::string> events;std::string fail;
-    unsigned irqMasks=0,waits=0,bmiQueries=0;bool romOverrides=false,chipChanged=false;
+    unsigned irqMasks=0,waits=0,bmiQueries=0;bool romOverrides=false,chipChanged=false,powerBlocked=false;
     struct ResetRegisters {
         ResetDriver *owner;
         bool read32(UInt32 address,UInt32 &value){
@@ -33,7 +33,8 @@ struct ResetDriver:Ath10kPCIDevice {
         _deviceId=device;_selectedHw=Ath10k::findCandidate(device,device==Ath10k::kQCA9377Device?1:10);
     }
     bool event(const char *stage){events.emplace_back(stage);return fail!=stage;}
-    void clearTargetProbeState(){}
+    bool powerIOBlocked(){return powerBlocked;}
+    void clearTargetProbeState(){event("clear-probe-state");}
     bool preparePCIeBringupParity(){return event("pci-parity");}
     void restorePCIeBringupParity(){event("restore-parity");_pcieParityRestored=true;}
     bool wakeTarget(bool &asserted){asserted=true;return event("wake");}
@@ -82,6 +83,10 @@ struct ResetDriver:Ath10kPCIDevice {
 };
 #include "reset_sequence_methods.inc"
 int main(){
+    // A power-blocked target probe must not clear state, reset or touch PCI/CE.
+    {auto d=std::make_unique<ResetDriver>();d->powerBlocked=true;d->_targetProbeAttempted=true;
+     assert(!d->probeTarget() && d->events.empty() && d->_targetProbeAttempted);}
+
     for(UInt16 device:{Ath10k::kQCA9377Device,Ath10k::kQCA6174Device}){
         auto p=std::make_unique<ResetDriver>(device);auto &d=*p;assert(d.probeTarget());
         assert(d.irqMasks==1 && d.waits==3 && d._cePipeInitPassCount==3 && d.bmiQueries==1 && !d.romOverrides);

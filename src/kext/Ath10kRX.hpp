@@ -6,7 +6,7 @@ static constexpr UInt32 kRXAssemblyBytes=16384+300,kRXBatchBytes=16384,kRXSubfra
 inline const char *rxDropName(ConnectionState::RxDrop reason){
     const char *names[]={"status","integrity","length","peer","decap","aggregate",
         "security","replay","key","plaintext","allocation","port","eapol",
-        "fragment","duplicate"};
+        "fragment","duplicate","firmware-discard"};
     return static_cast<UInt32>(reason)<static_cast<UInt32>(ConnectionState::DropCount)?
         names[static_cast<UInt32>(reason)]:"unknown";
 }
@@ -152,11 +152,14 @@ inline bool normalizeRawRX(const UInt8 *d,UInt32 available,UInt16 indicated,UInt
     outBytes=300+nativeHeader+body;return true;
 }
 inline bool appendRXBatch(ConnectionState &s,RXBatch &b,const UInt8 *d,UInt32 available,
-                           UInt8 status,UInt16 peer,UInt16 indicated=0){
+                           UInt8 status,UInt16 peer,UInt16 indicated=0,bool discardFlagSource=false){
     if(b.failed)return false;
     auto fail=[&](ConnectionState::RxDrop reason){b.failed=true;rxDrop(s,reason);return false;};
     if(!d || available<300)return fail(ConnectionState::Length);
-    if(status!=1)return fail(ConnectionState::Status);
+    // HTT RX_PADDR/RX_FRAG parsing maps FW_RX_DESC_INFO0_DISCARD to
+    // status 8. It is an intentional firmware recycle, not a malformed RX
+    // status; keep it visible without inflating the generic error counter.
+    if(status!=1)return fail(status==8 && discardFlagSource?ConnectionState::FirmwareDiscard:ConnectionState::Status);
     const UInt32 attention=connLE32(d+4);
     if(attention&((1u<<27)|(1u<<28)))return fail(ConnectionState::Length);
     const UInt32 bad=(1u<<3)|(1u<<4)|(1u<<7)|(1u<<8)|(1u<<9)|(1u<<13)|

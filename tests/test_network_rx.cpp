@@ -40,7 +40,7 @@ public:
     mbuf_t allocatePacket(UInt32 bytes){return failAllocation?nullptr:new Packet(bytes);}
     void freePacket(mbuf_t p){delete p;}
     template<class... T>void setProperty(T...){}
-    void deliverNetworkRX(const UInt8 *,UInt8,UInt16,UInt16,UInt32);
+    void deliverNetworkRX(const UInt8 *,UInt8,UInt16,UInt16,UInt32,bool discardFlagSource=false);
     void finishNetworkRX();void releaseRXBatch(RXBatch &);void serviceRXReorder(UInt64);
     ~Ath10kPCIDevice(){_rxReorder.reset([](RXBatch *b){IOFree(b,sizeof(*b));});}
 };

@@ -68,6 +68,7 @@ public:
     bool powerBlocked=false;bool powerIOBlocked(){return powerBlocked;}
     bool maskRuntimeWorkerIRQ();bool unmaskRuntimeWorkerIRQ();
     bool maskRuntimeWorkerIRQLocked();bool unmaskRuntimeWorkerIRQLocked();
+    bool runtimeIRQMaskFailure();
     const char *startRuntimeWorkerIRQ();void stopRuntimeWorkerIRQ();
     static bool runtimeIRQFilter(OSObject *,IOFilterInterruptEventSource *);
     static void runtimeIRQAction(OSObject *,IOInterruptEventSource *,int);
@@ -152,6 +153,10 @@ int main(){
     }
     Ath10kPCIDevice mask;assert(!mask.startRuntimeWorkerIRQ());mask._regs.fail=true;
     assert(Ath10kPCIDevice::runtimeIRQFilter(&mask,mask._runtimeIRQ));
+    // A filter failure must survive a subsequent otherwise successful MMIO readback.
+    mask._regs.fail=false;const auto failedCalls=mask._regs.reads+mask._regs.writes;
+    assert(mask.runtimeIRQMaskFailure() && !mask.maskRuntimeWorkerIRQ() && !mask.unmaskRuntimeWorkerIRQ());
+    assert(mask._regs.reads+mask._regs.writes==failedCalls);
     Ath10kPCIDevice::runtimeIRQAction(&mask,mask._runtimeIRQ,1);
     assert(mask.stopped=="runtime-irq-mask" && !mask.services);
     // After WillSleep begins, inaccessible PCI must not be touched by new

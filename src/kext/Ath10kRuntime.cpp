@@ -113,11 +113,19 @@ void Ath10kPCIDevice::publishRuntimePower()
 // Disable local interrupts while holding this short spin lock; otherwise a
 // same-CPU filter could deadlock against the interrupted worker. No event-source
 // enable/disable, allocation, DMA sync or work-loop action runs under this lock.
+bool Ath10kPCIDevice::runtimeIRQMaskFailure()
+{
+    if(!_runtimeIRQLock)return true;
+    const IOInterruptState state=IOSimpleLockLockDisableInterrupt(_runtimeIRQLock);
+    const bool failed=_runtimeIRQMaskFailed;
+    IOSimpleLockUnlockEnableInterrupt(_runtimeIRQLock,state);
+    return failed;
+}
 bool Ath10kPCIDevice::maskRuntimeWorkerIRQ()
 {
     if(!_runtimeIRQLock)return false;
     const IOInterruptState state=IOSimpleLockLockDisableInterrupt(_runtimeIRQLock);
-    const bool ok=powerIOBlocked() || maskRuntimeWorkerIRQLocked();
+    const bool ok=powerIOBlocked() || (!_runtimeIRQMaskFailed && maskRuntimeWorkerIRQLocked());
     IOSimpleLockUnlockEnableInterrupt(_runtimeIRQLock,state);
     return ok;
 }
@@ -125,7 +133,7 @@ bool Ath10kPCIDevice::unmaskRuntimeWorkerIRQ()
 {
     if(!_runtimeIRQLock)return false;
     const IOInterruptState state=IOSimpleLockLockDisableInterrupt(_runtimeIRQLock);
-    const bool ok=powerIOBlocked() || (_runtimeIRQArmed && unmaskRuntimeWorkerIRQLocked());
+    const bool ok=powerIOBlocked() || (_runtimeIRQArmed && !_runtimeIRQMaskFailed && unmaskRuntimeWorkerIRQLocked());
     IOSimpleLockUnlockEnableInterrupt(_runtimeIRQLock,state);
     return ok;
 }
@@ -243,7 +251,7 @@ void Ath10kPCIDevice::runtimeIRQAction(OSObject *owner,IOInterruptEventSource *s
     auto *self=OSDynamicCast(Ath10kPCIDevice,owner);
     if(!self || source!=self->_runtimeIRQ || !self->_wmiLive.active || !self->_runtimeIRQArmed || self->powerIOBlocked())return;
     ++self->_runtimeIRQWorkers;
-    if(self->_runtimeIRQMaskFailed){self->endWMIRuntime("runtime-irq-mask");return;}
+    if(self->runtimeIRQMaskFailure()){self->endWMIRuntime("runtime-irq-mask");return;}
     for(UInt32 ce=1;ce<=3;++ce)
         if(!self->_regs.write32(Ath10k::ceBaseAddress(ce)+Ath10k::kCEHostIS,Ath10k::kCEHostInterruptMask)){
             self->endWMIRuntime("runtime-irq-ack");return;

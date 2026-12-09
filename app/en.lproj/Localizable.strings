@@ -220,3 +220,5 @@
 "wpa2-handshake-timeout" = "WPA2 handshake timed out.";
 "management-response-timeout" = "Management frame response timed out.";
 "ap-power-constraint-forbids-tx" = "Access point power constraint forbids transmission.";
+
+"Wake scan failed. Scan again to retry." = "Wake scan failed. Scan again to retry.";

@@ -99,6 +99,10 @@ int main() {
     const unsigned blockedPolls=blocked._wmiLive.polls;
     Ath10kPCIDevice::wmiTimerFired(&blocked,blocked._wmiTimer);
     assert(blocked._wmiLive.active && !blocked.resets && blocked._wmiLive.polls==blockedPolls);
+    // A pending PM transition must also prevent initial/repeated runtime arming.
+    blocked._wmiTimer->cancelTimeout();
+    assert(blocked._wmiWorkLoop->runAction(Ath10kPCIDevice::controlWMIRuntime,&blocked)==kIOReturnNotReady);
+    assert(!blocked._wmiTimer->armed && blocked.resets==0);
     blocked._regs.mmioFails=false;blocked.releaseWMIRuntime();
     InitDriver power;live(power);assert(power.setPowerState(0,&power)==0);
     assert(!power._wmiLive.active && power.resets==1 && !power._wmiTimer->armed);

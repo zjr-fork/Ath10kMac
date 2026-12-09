@@ -193,7 +193,8 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  NSTimeInterval _lastPanelScanAt,_panelScanRetryAt;
  NSTimeInterval _lastSignalQueryAt;
  int32_t _signalDbm;
- NSUInteger _wakeRestartAttempts;
+ NSUInteger _wakeRestartAttempts,_wakeScanAttempts,_wakeDisconnectAttempts;
+ BOOL _wakeFreshScan,_wakeScanIssued,_wakeDisconnectIssued,_manualDisconnect;
  NSUInteger _panelScanRetries,_statusIconCycle;
  BOOL _statusIconAnimating;
  BOOL _disconnecting,_rekeyKeysReady,_rekeyResponsePending,_securityHold;
@@ -338,7 +339,8 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 }
 -(void)beginRecoveryWithHeading:(NSString *)heading message:(NSString *)message {
  NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
- _wakeRecoveryPending=YES;_wakeRestartIssued=NO;_wakeRestartAttempts=0;_wakeDeadline=now+120.0;_wakeNextCheckAt=now;
+ _wakeRecoveryPending=YES;_wakeRestartIssued=NO;_wakeRestartAttempts=0;
+ _wakeFreshScan=NO;_wakeScanIssued=NO;_wakeDisconnectIssued=NO;_wakeScanAttempts=0;_wakeDisconnectAttempts=0;_wakeDeadline=now+120.0;_wakeNextCheckAt=now;
  _failed=NO;_scanInProgress=NO;_waitingForInitialScan=NO;
  _connect.enabled=YES;_networks.enabled=YES;_password.enabled=YES;_refresh.enabled=YES;
  _statusHeading.stringValue=heading;_status.stringValue=message;
@@ -367,15 +369,17 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 }
 -(void)workspaceDidWake:(NSNotification *)note {
  if(!NSThread.isMainThread){dispatch_async(dispatch_get_main_queue(),^{[self workspaceDidWake:note];});return;}
- (void)note;if(!_timer)return;
+ (void)note;if(!_timer||(_wakeFreshScan&&(_wakeRecoveryPending||_waitingForDriver)))return;
  [self beginRecoveryWithHeading:L(@"Restoring Wi-Fi after wake") message:L(@"Checking the adapter state and restarting it safely if needed…")];
+ _wakeFreshScan=YES;_connect.enabled=NO;_refresh.enabled=NO;_disconnect.enabled=NO;_wakeNextCheckAt=NSProcessInfo.processInfo.systemUptime+1.0;
+ NSLog(@"Ath10kConnectivity: BootFix-B workspace wake");
 }
 -(void)recoverAfterWake {
  NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;if(now<_wakeNextCheckAt)return;
- if(now>_wakeDeadline){_wakeRecoveryPending=NO;_failed=YES;_statusHeading.stringValue=L(@"Wi-Fi recovery timed out");_status.stringValue=L(@"The adapter did not return after a safe restart. Restart macOS, then try again.");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];return;}
+ if(now>_wakeDeadline){_wakeRecoveryPending=NO;_wakeFreshScan=NO;_connect.enabled=YES;_refresh.enabled=YES;_failed=YES;_statusHeading.stringValue=L(@"Wi-Fi recovery timed out");_status.stringValue=L(@"The adapter did not return after a safe restart. Restart macOS, then try again.");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];return;}
  if(_wakeRestartIssued){
   kern_return_t result=[self openDriver];if(result){_wakeNextCheckAt=now+1.0;return;}
-  _wakeRecoveryPending=NO;_wakeRestartIssued=NO;_waitingForDriver=YES;_waitingForInitialScan=NO;_scanInProgress=NO;_scanStartedAt=now;_autoConnectAttempted=NO;_session=NO;_secure=NO;_disconnecting=NO;_menuShowsConnected=NO;_connectedSSID=nil;
+  _wakeRecoveryPending=NO;_wakeRestartIssued=NO;_wakeScanIssued=NO;_wakeDisconnectIssued=NO;_waitingForDriver=YES;_waitingForInitialScan=NO;_scanInProgress=NO;_scanStartedAt=now;_autoConnectAttempted=NO;_session=NO;_secure=NO;_disconnecting=NO;_menuShowsConnected=NO;_connectedSSID=nil;
   _keysSubmitted=NO;_m4Sent=NO;_authorized=NO;_failed=NO;_pendingLength=0;_pendingSSID=nil;_passwordForSave=nil;_supplicant.reset();AthSecurity::wipe(_pending,sizeof(_pending));[self clearRekeyState];
   [_rows removeAllObjects];[_networks removeAllItems];_connect.enabled=NO;_refresh.enabled=NO;
   _statusHeading.stringValue=L(@"Starting Wi-Fi after wake");_status.stringValue=L(@"The adapter is restarting safely. It will scan and reconnect to your preferred saved network when ready.");
@@ -400,12 +404,66 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   // quiesce/rematch checks and refuses quarantine or suspended hardware.
   [self requestSafeAdapterRestartAt:now];return;
  }
- _wakeRecoveryPending=NO;_autoConnectAttempted=NO;
+ // The link flag is not evidence of a usable post-sleep association.
+ // On a real workspace wake, use a fresh scan even if the old link is up.
+ if(_wakeFreshScan){
+  if(status.flags&64u){_wakeNextCheckAt=now+1.0;return;}
+  if(!_wakeScanIssued && _wakeDisconnectAttempts<3 && (status.flags&4u) && _session && !_manualDisconnect &&
+     _remember.state==NSControlStateValueOn && _connectedSSID.length &&
+     [[self savedNetworks] containsObject:_connectedSSID] &&
+     (!_secure || [self savedPasswordForSSID:_connectedSSID].length)){
+   // Only tear down an owned link if credentials are available for a fresh
+   // association. The driver's normal Disconnect path owns key/peer cleanup.
+   if(!_wakeDisconnectIssued){
+    ++_wakeDisconnectAttempts;
+    kern_return_t disconnected=[self call:AthControl::Disconnect request:nullptr response:nullptr];
+    NSLog(@"Ath10kConnectivity: wake disconnect result=0x%x",disconnected);
+    if(!disconnected){_wakeDisconnectIssued=YES;_menuShowsConnected=NO;_disconnect.enabled=NO;}
+   }
+   _wakeNextCheckAt=now+1.0;return;
+  }
+  if(_wakeDisconnectIssued && status.stage!=0){_wakeNextCheckAt=now+1.0;return;}
+  if(status.stage==0 || (status.flags&4u)){
+   if(status.stage==0 && (_session || !_wakeScanIssued)){
+    _session=NO;_secure=NO;_disconnecting=NO;_menuShowsConnected=NO;_connectedSSID=nil;
+    _keysSubmitted=NO;_m4Sent=NO;_authorized=NO;_pendingLength=0;_pendingSSID=nil;_passwordForSave=nil;
+    _pendingSwitchSSID=nil;_pendingSwitchPassword=nil;_supplicant.reset();AthSecurity::wipe(_pending,sizeof(_pending));[self clearRekeyState];
+   }
+   if(_wakeScanIssued){
+    if(!(status.flags&2u)){_wakeNextCheckAt=now+1.0;return;}
+    _wakeScanIssued=NO;
+    const bool scanFailed=info.length>=112 && (readLE32(info.data+108)&6u);
+    if(((!status.count && !(status.flags&4u)) || scanFailed) && _wakeScanAttempts<3){_wakeNextCheckAt=now+2.0;return;}
+    if(scanFailed){
+     _wakeRecoveryPending=NO;_wakeFreshScan=NO;_autoConnectAttempted=_manualDisconnect||(status.flags&4u);
+     _refresh.enabled=YES;_connect.enabled=YES;_disconnect.enabled=_session&&(status.flags&4u);
+     _statusHeading.stringValue=L(@"Scan could not start");_status.stringValue=L(@"Wake scan failed. Scan again to retry.");
+     [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];return;
+    }
+    _wakeRecoveryPending=NO;_wakeFreshScan=NO;_autoConnectAttempted=_manualDisconnect||(status.flags&4u)||!(status.flags&1024u);
+    _connect.enabled=YES;_networks.enabled=YES;_password.enabled=YES;_remember.enabled=YES;_refresh.enabled=YES;_disconnect.enabled=_session&&(status.flags&4u);
+    NSLog(@"Ath10kConnectivity: wake fresh scan complete count=%u link=%u",status.count,(status.flags&4u)!=0?1u:0u);
+    [self loadNetworks];return;
+   }
+   if(!(status.flags&2u)){_wakeNextCheckAt=now+1.0;return;}
+   if(_wakeScanAttempts>=3){
+    _wakeRecoveryPending=NO;_wakeFreshScan=NO;_autoConnectAttempted=_manualDisconnect||(status.flags&4u);
+    _refresh.enabled=YES;_connect.enabled=YES;_statusHeading.stringValue=L(@"Scan could not start");
+    _status.stringValue=L(@"Wake scan failed. Scan again to retry.");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];return;
+   }
+   AthControl::Request scan{};[self fillScanCountry:scan];++_wakeScanAttempts;
+   kern_return_t scanned=[self call:AthControl::Scan request:&scan response:nullptr];
+   NSLog(@"Ath10kConnectivity: wake scan attempt=%lu result=0x%x",(unsigned long)_wakeScanAttempts,scanned);
+   if(!scanned){_wakeScanIssued=YES;[_rows removeAllObjects];[_networks removeAllItems];_copyNetworkDetails.enabled=NO;}
+   _wakeNextCheckAt=now+(scanned?2.0:1.0);return;
+  }
+ }
+ _wakeRecoveryPending=NO;_autoConnectAttempted=_manualDisconnect;
  if(status.flags&4){_menuShowsConnected=YES;_statusHeading.stringValue=L(@"Wi-Fi restored");_status.stringValue=L(@"The driver kept the connection through wake.");_disconnect.enabled=YES;}
  else if(status.stage!=0){
-  if(!_session){[self requestSafeAdapterRestartAt:now];return;}
+  if(!_session){_wakeRecoveryPending=YES;[self requestSafeAdapterRestartAt:now];return;}
   kern_return_t abortResult=[self call:AthControl::Abort request:nullptr response:nullptr];
-  if(abortResult){[self requestSafeAdapterRestartAt:now];return;}
+  if(abortResult){_wakeRecoveryPending=YES;[self requestSafeAdapterRestartAt:now];return;}
   _session=NO;_disconnecting=NO;_secure=NO;_connectedSSID=nil;_menuShowsConnected=NO;_supplicant.reset();AthSecurity::wipe(_pending,sizeof(_pending));_pendingLength=0;[self clearRekeyState];_wakeRecoveryPending=YES;_wakeNextCheckAt=now+1.0;return;
  }
  else{_session=NO;_disconnecting=NO;_connectedSSID=nil;_menuShowsConnected=NO;_connect.enabled=YES;_networks.enabled=YES;_password.enabled=YES;_remember.enabled=YES;_refresh.enabled=YES;_statusHeading.stringValue=L(@"Checking saved networks");_status.stringValue=L(@"The adapter is ready. Reconnecting to your preferred saved network…");[self initialScanOrLoad];}
@@ -717,7 +775,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
 }
 -(void)refresh:(id)sender {
- (void)sender;if(!_driver)return;
+ (void)sender;if(!_driver||_wakeRecoveryPending)return;
  if(_scanInProgress)return;
  AthControl::Response st{};if([self call:AthControl::Status request:nullptr response:&st])return;
  if(!(st.flags&2)){_waitingForInitialScan=YES;_scanStartedAt=NSProcessInfo.processInfo.systemUptime;_refresh.enabled=NO;_refresh.title=L(@"Waiting…");_statusHeading.stringValue=L(@"Preparing scan");_status.stringValue=L(@"Waiting for the driver's first scan to finish…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];return;}
@@ -842,7 +900,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  [self updateScanSpinner];
  [self updateMenuProgress:_status.stringValue];
  [self rebuildStatusMenu];
- if(!_autoConnectAttempted&&_remember.state==NSControlStateValueOn){
+ if(!_manualDisconnect&&!_autoConnectAttempted&&_remember.state==NSControlStateValueOn){
   NSArray<NSString *> *profiles=[self savedNetworks];BOOL nearby=NO;
   for(NSString *preferredSSID in profiles){NSInteger index=[self rowIndexForSSID:preferredSSID];if(index==NSNotFound)continue;nearby=YES;
    const uint8_t *b=static_cast<const uint8_t *>(_rows[(NSUInteger)index].bytes);
@@ -856,7 +914,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  [self updateMenuProgress:_status.stringValue];
 }
 -(void)connect:(id)sender {
- (void)sender;
+ (void)sender;if(_wakeRecoveryPending)return;
  NSData *selectedData=_networks.selectedItem.representedObject;
  if(![selectedData isKindOfClass:NSData.class]||[_rows indexOfObjectIdenticalTo:selectedData]==NSNotFound)return;
  const uint8_t *b=(const uint8_t *)selectedData.bytes;
@@ -908,13 +966,13 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   return;
  }
  _failed=NO;_keysSubmitted=NO;_m4Sent=NO;_authorized=NO;_pendingLength=0;[self clearRekeyState];
- _session=YES;_connectedSSID=_pendingSSID;[self selectNetworkForSSID:_connectedSSID];_statusHeading.stringValue=L(@"Connecting");_status.stringValue=L(@"Associating with the selected network…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
+ _manualDisconnect=NO;_session=YES;_connectedSSID=_pendingSSID;[self selectNetworkForSSID:_connectedSSID];_statusHeading.stringValue=L(@"Connecting");_status.stringValue=L(@"Associating with the selected network…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
 }
 -(void)disconnect:(id)sender {
- (void)sender;if(!_session || _disconnecting)return;
+ (void)sender;if(_wakeRecoveryPending||!_session||_disconnecting)return;
  kern_return_t r=[self call:AthControl::Disconnect request:nullptr response:nullptr];
  if(r){_status.stringValue=[NSString stringWithFormat:L(@"Could not start disconnecting (0x%x). Wait for the current connection to finish."),r];return;}
- _disconnecting=YES;_disconnect.enabled=NO;
+ _manualDisconnect=(_pendingSwitchSSID.length==0);_disconnecting=YES;_disconnect.enabled=NO;
  _supplicant.reset();AthSecurity::wipe(_pending,sizeof(_pending));[self clearRekeyState];_pendingLength=0;_password.stringValue=@"";
  _statusHeading.stringValue=L(@"Disconnecting");_status.stringValue=L(@"Waiting for the device to confirm disconnection…");
  [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
@@ -928,12 +986,15 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  [self updateScanSpinner];
  AthControl::Response status{};kern_return_t statusResult=[self call:AthControl::Status request:nullptr response:&status];
  if(_waitingForDriver){
+  if(_wakeFreshScan&&NSProcessInfo.processInfo.systemUptime>_wakeDeadline){
+   _waitingForDriver=NO;_wakeRecoveryPending=YES;_wakeNextCheckAt=0;[self recoverAfterWake];return;
+  }
   if(statusResult==kIOReturnNotReady){
    if(NSProcessInfo.processInfo.systemUptime-_scanStartedAt>600){_waitingForDriver=NO;_refresh.enabled=YES;_refresh.title=L(@"Scan");_statusHeading.stringValue=L(@"Driver startup timed out");_status.stringValue=L(@"The Wi-Fi driver did not become ready within 10 minutes. Check the boot log before restarting.");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];}
    return;
   }
   if(statusResult){[self fail:L(@"Lost communication with the kext during driver startup.")];return;}
-  _waitingForDriver=NO;_connect.enabled=YES;_networks.enabled=YES;_password.enabled=YES;_remember.enabled=YES;_refresh.enabled=YES;_statusHeading.stringValue=L(@"Driver ready");_status.stringValue=L(@"The adapter is ready. Checking for nearby networks…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];[self initialScanOrLoad];return;
+  _waitingForDriver=NO;_connect.enabled=YES;_networks.enabled=YES;_password.enabled=YES;_remember.enabled=YES;_refresh.enabled=YES;_statusHeading.stringValue=L(@"Driver ready");_status.stringValue=L(@"The adapter is ready. Checking for nearby networks…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];if(_wakeFreshScan){_wakeRecoveryPending=YES;_wakeNextCheckAt=NSProcessInfo.processInfo.systemUptime;}else [self initialScanOrLoad];return;
  }
  if(statusResult){[self fail:L(@"Lost communication with the kext.")];return;}
  if(!(status.flags&1u)){

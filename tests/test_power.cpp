@@ -3,8 +3,11 @@
 #include <cstdint>
 #include "Ath10kPower.hpp"
 using IOReturn=int;using vm_size_t=unsigned long;
-constexpr int kIOReturnBadArgument=1,kIOReturnSuccess=0;
-constexpr unsigned kIOMessageSystemWillSleep=1,kIOMessageSystemHasPoweredOn=2,kIOMessageSystemWillNotSleep=3;
+constexpr int kIOReturnBadArgument=1,kIOReturnSuccess=0,kIOReturnNotReady=2,kIOReturnError=3;
+constexpr unsigned kIOMessageSystemWillSleep=1,kIOMessageSystemHasPoweredOn=2,kIOMessageSystemWillNotSleep=3,kIOMessageSystemCapabilityChange=4;
+constexpr unsigned kIOPMSystemCapabilityCPU=1,kIOPMSystemCapabilityWillChange=1,kIOPMSystemCapabilityDidChange=2;
+struct IOPMSystemCapabilityChangeParameters{uint32_t notifyRef=0,maxWaitForReply=0,changeFlags=0,reserved=0,fromCapabilities=0,toCapabilities=0,reserved2[4]{};};
+static UInt32 OSIncrementAtomic(volatile UInt32 *p){return (*p)++;}
 class Ath10kPCIDevice;using OSObject=Ath10kPCIDevice;using IOService=Ath10kPCIDevice;
 #define OSDynamicCast(type,p) (p)
 static void IOLog(const char *,...){}
@@ -19,19 +22,21 @@ static IONotifier *registerPrioritySleepWakeInterest(Handler,void *,void *){++re
 struct IOPowerStateChangeNotification{void *powerRef=nullptr;unsigned long returnValue=123;};
 static void *acked=nullptr;static void acknowledgeSleepWakeNotification(void *ref){acked=ref;}
 struct Gate{
- bool inside=false;
- template<class F> int runAction(F fn,Ath10kPCIDevice *d,void *p){inside=true;int r=fn(d,p,nullptr,nullptr,nullptr);inside=false;return r;}
+ bool inside=false,fail=false;
+ template<class F> int runAction(F fn,Ath10kPCIDevice *d,void *p){if(fail)return kIOReturnNotReady;inside=true;int r=fn(d,p,nullptr,nullptr,nullptr);inside=false;return r;}
 };
 class Ath10kPCIDevice{
 public:
  Gate loop;Gate *_wmiWorkLoop=&loop;
- Ath10k::PowerState _power{};volatile UInt32 _powerIOBlock=0;
+ Ath10k::PowerState _power{};volatile UInt32 _powerIOBlock=0,_powerRawNotifications=0;
  IONotifier *_powerNotifier=nullptr;bool _systemSuspended=false,_dmaQuarantine=false;
  Ath10kPCIDevice *_pci=this;
  struct{bool active=true;const char *status="active";} _wmiLive;
- unsigned resets=0,published=0;bool resetQuarantines=false,pciPowered=true;
+ unsigned resets=0,published=0;bool resetQuarantines=false,pciPowered=true,canIsolate=true;
+ unsigned isolations=0;
+ bool stopDMAForRelease(bool force){assert(force && loop.inside && pciPowered);++isolations;return canIsolate;}
  bool preparePowerNotifications();void releasePowerNotifications();bool powerIOBlocked();bool powerRestartAllowed();
- void requestPowerEvent(Ath10k::PowerEvent);void publishPowerState();
+ IOReturn requestPowerEvent(Ath10k::PowerEvent);void publishPowerState();
  static IOReturn controlPowerState(OSObject *,void *,void *,void *,void *);
  static IOReturn powerNotification(void *,void *,UInt32,IOService *,void *,vm_size_t);
  template<class... T> void setProperty(T...){}
@@ -55,9 +60,11 @@ int main(){
  d.pciPowered=false;d.requestPowerEvent(PowerEvent::DeviceOff);
  d.requestPowerEvent(PowerEvent::DeviceOff);
  assert(d.resets==1 && d._power.sleeps==1 && d._systemSuspended);
+ assert(d._power.deviceOffEvents==2 && d._power.deviceOnEvents==0);
  // DeviceOn can occur before SystemHasPoweredOn; it must not permit recovery.
  d.pciPowered=true;d.requestPowerEvent(PowerEvent::DeviceOn);
  assert(d._systemSuspended && d._power.needsRestart && d.powerIOBlocked() && !d.powerRestartAllowed());
+ assert(d._power.deviceOnEvents==1);
  d.powerNotification(&d,nullptr,kIOMessageSystemHasPoweredOn,nullptr,nullptr,0);
  assert(!d._systemSuspended && d._power.wakes==1 && !d._wmiLive.active && d.powerIOBlocked() && d.powerRestartAllowed());
  assert(!strcmp(d._wmiLive.status,"wake-restart-required"));
@@ -88,5 +95,52 @@ int main(){
  Ath10kPCIDevice fail;fail.resetQuarantines=true;fail.requestPowerEvent(PowerEvent::SystemSleep);
  fail.requestPowerEvent(PowerEvent::SystemWake);
  assert(fail._dmaQuarantine && fail.powerIOBlocked() && !strcmp(fail._power.status,"wake-dma-quarantined"));
+ // Failed isolation/dispatch does not acknowledge success or permit wake restart.
+ Ath10kPCIDevice unsafe;unsafe.resetQuarantines=true;unsafe.canIsolate=false;
+ acked=nullptr;note.powerRef=&unsafe;note.returnValue=0;
+ assert(unsafe.powerNotification(&unsafe,nullptr,kIOMessageSystemWillSleep,nullptr,&note,sizeof(note))==0);
+ assert(!acked && note.returnValue==Ath10k::kPowerFailureAckTimeoutUS && !unsafe._power.dmaIsolated);
+ unsafe.pciPowered=false;assert(unsafe.requestPowerEvent(PowerEvent::DeviceOff)==kIOReturnError && unsafe.isolations==1);
+ unsafe.pciPowered=true;unsafe.requestPowerEvent(PowerEvent::DeviceOn);unsafe.requestPowerEvent(PowerEvent::SystemWake);
+ assert(unsafe.powerIOBlocked() && !unsafe.powerRestartAllowed() && unsafe._dmaQuarantine);
+ Ath10kPCIDevice dispatch;dispatch.loop.fail=true;acked=nullptr;note.powerRef=&dispatch;
+ assert(dispatch.powerNotification(&dispatch,nullptr,kIOMessageSystemWillSleep,nullptr,&note,sizeof(note))==0);
+ assert(!acked && dispatch.powerIOBlocked() && !dispatch.resets && note.returnValue==Ath10k::kPowerFailureAckTimeoutUS);
+ dispatch.loop.fail=false;dispatch.requestPowerEvent(PowerEvent::SystemWake);
+ assert(dispatch.powerIOBlocked() && !dispatch.powerRestartAllowed() && dispatch._dmaQuarantine);
+ Ath10kPCIDevice missing;missing._wmiWorkLoop=nullptr;
+ assert(missing.requestPowerEvent(PowerEvent::DeviceOff)==kIOReturnNotReady && missing.powerIOBlocked());
+ // Startup and display-only capability changes never perform hardware I/O.
+ Ath10kPCIDevice cap;IOPMSystemCapabilityChangeParameters change{};
+ auto notify=[&](unsigned flags,unsigned from,unsigned to){
+  change.changeFlags=flags;change.fromCapabilities=from;change.toCapabilities=to;change.maxWaitForReply=99;
+  assert(cap.powerNotification(&cap,nullptr,kIOMessageSystemCapabilityChange,nullptr,&change,sizeof(change))==0);
+  assert(change.maxWaitForReply==0);
+ };
+ notify(2,0,3);notify(1,3,1);notify(2,3,1);
+ assert(cap._powerRawNotifications==3 && !cap.resets && !cap.powerIOBlocked());
+ assert(cap._power.deviceOnEvents==0 && cap._power.deviceOffEvents==0);
+ assert(cap.powerNotification(&cap,nullptr,kIOMessageSystemCapabilityChange,nullptr,&change,1)==0);
+ assert(!cap.resets);
+ notify(1,1,0);assert(cap._power.capabilitySleeping && cap._power.sleeps==1 && cap.resets==1 && cap.powerIOBlocked());
+ cap.requestPowerEvent(PowerEvent::SystemSleep);cap.requestPowerEvent(PowerEvent::DeviceOff);
+ cap.pciPowered=false;notify(2,1,0);assert(cap.resets==1 && cap.isolations==1);
+ cap.pciPowered=true;cap.requestPowerEvent(PowerEvent::DeviceOn);cap.requestPowerEvent(PowerEvent::SystemWake);
+ assert(cap._systemSuspended && !cap.powerRestartAllowed());
+ notify(1,0,1);assert(cap._systemSuspended);
+ notify(2,0,1);assert(!cap._systemSuspended && cap._power.wakes==1 && cap.powerRestartAllowed());
+ notify(2,0,3);assert(cap._power.wakes==1 && cap.resets==1);
+ // Capability-only isolation failure remains blocked and cannot restart.
+ Ath10kPCIDevice capFail;capFail.canIsolate=false;change.changeFlags=1;change.fromCapabilities=1;change.toCapabilities=0;
+ capFail.powerNotification(&capFail,nullptr,kIOMessageSystemCapabilityChange,nullptr,&change,sizeof(change));
+ change.changeFlags=2;change.fromCapabilities=0;change.toCapabilities=1;
+ capFail.powerNotification(&capFail,nullptr,kIOMessageSystemCapabilityChange,nullptr,&change,sizeof(change));
+ assert(capFail._dmaQuarantine && !capFail.powerRestartAllowed());
+ Ath10kPCIDevice capDispatch;capDispatch.loop.fail=true;change.changeFlags=1;change.fromCapabilities=1;change.toCapabilities=0;
+ capDispatch.powerNotification(&capDispatch,nullptr,kIOMessageSystemCapabilityChange,nullptr,&change,sizeof(change));
+ assert(capDispatch.powerIOBlocked() && !capDispatch.powerRestartAllowed() && capDispatch.resets==0);
+ capDispatch.loop.fail=false;change.changeFlags=2;change.fromCapabilities=0;change.toCapabilities=1;
+ capDispatch.powerNotification(&capDispatch,nullptr,kIOMessageSystemCapabilityChange,nullptr,&change,sizeof(change));
+ assert(capDispatch._dmaQuarantine && !capDispatch.powerRestartAllowed());
  registrationFail=true;Ath10kPCIDevice alloc;assert(!alloc.preparePowerNotifications() && !alloc._powerNotifier);
 }

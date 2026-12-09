@@ -192,7 +192,7 @@ public:
     void *_powerNotifier=nullptr;
     bool powerIOBlocked();
     bool powerRestartAllowed();
-    void requestPowerEvent(Ath10k::PowerEvent);
+    IOReturn requestPowerEvent(Ath10k::PowerEvent);
     void publishPowerState();
     static IOReturn controlPowerState(OSObject *,void *,void *,void *,void *);
     const char *serviceRuntime();
@@ -203,12 +203,14 @@ public:
     const char *idleRuntimePower(bool,bool &asleep){asleep=false;return nullptr;}
     void stopRuntimeWorkerIRQ(){_runtimeIRQArmed=false;}
     void pauseRXReserve(){}
-    bool maskRuntimeWorkerIRQ(){return true;}
+    bool maskRuntimeWorkerIRQ(){return !_runtimeIRQMaskFailed;}
     bool unmaskRuntimeWorkerIRQ(){return true;}
     IOSimpleLock *_runtimeIRQLock=nullptr;
     IOSimpleLock *_runtimeWakeLock=nullptr;
     IOFilterInterruptEventSource *_runtimeIRQ=nullptr;
+    bool _irqEnabled=false,_irqMessaged=true;
     bool _runtimeIRQAdded=false,_runtimeIRQArmed=false,_runtimeIRQMaskFailed=false,_runtimeIRQDeferred=false,_systemSuspended=false;
+    bool runtimeIRQMaskFailure(){return _runtimeIRQMaskFailed;}
     UInt64 _nextRxDoneRetryMs=0;
     UInt32 _lastMaintenanceRxPackets=0,_lastMaintenanceTxPackets=0;
     bool prepareWMIRuntime();
@@ -284,8 +286,8 @@ public:
     const UInt8 *_rxServiceData[256]{};
     void finishNetworkRX(){if(!_rxBatch.failed)receivedFrames+=_rxBatch.count;}
     void serviceRXReorder(UInt64){}
-    void deliverNetworkRX(const UInt8 *d,UInt8 status,UInt16 peer,UInt16 length=0,UInt32 availableBytes=2048){
-        Ath10k::appendRXBatch(_connection,_rxBatch,d,availableBytes,status,peer,length);
+    void deliverNetworkRX(const UInt8 *d,UInt8 status,UInt16 peer,UInt16 length=0,UInt32 availableBytes=2048,bool discardFlagSource=false){
+        Ath10k::appendRXBatch(_connection,_rxBatch,d,availableBytes,status,peer,length,discardFlagSource);
     }
     struct Queue {UInt32 wakes=0;void service(unsigned options){assert(options==1);++wakes;}} queue;
     bool queueEnabled=false;
@@ -313,7 +315,7 @@ public:
     Buffer _wmiRxBuffer;
     Ath10k::WMIBootstrapState _wmi{};
     Buffer _htcControlBuffer;
-    bool _runtimeActive = true, _runtimeCE1Armed = true;
+    bool _runtimeActive = true, _runtimeCE1Armed = true, _runtimeInterruptsEnabled = false;
     UInt32 _runtimeRxSlot = 0, _runtimeRxNext = 1;
     UInt32 _runtimeLastCE1Read = 0, _runtimeLastCE1Write = 1;
     UInt32 _runtimeRxPostedCount = 1, _runtimeRxReplenishedCount = 1;
@@ -364,7 +366,7 @@ public:
     std::function<bool(UInt32,void *,UInt32)> diagReadHook;
     bool ce7DiagnosticRead(UInt32 a,void *p,UInt32 n){return diagReadHook && diagReadHook(a,p,n);}
     bool quiesceTargetAfterBMI();
-    bool stopDMAForRelease();
+    bool stopDMAForRelease(bool forceIsolation=false);
     bool resetOK = true, wakeOK = true, deinitOK = true;
     unsigned resets = 0;
     bool pulseColdResetForQuiesce() { ++resets; return resetOK; }

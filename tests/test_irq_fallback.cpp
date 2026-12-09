@@ -49,6 +49,6 @@ int main(){
     {Ath10kPCIDevice d;d.pci.sources={1};d.pci.config[4]=0xffff;assert(!d.prepareIRQParity() && !d._intxConfigChanged);}
     {Ath10kPCIDevice d;d.pci.sources={0};assert(d.prepareIRQParity() && !d._irqMessaged);d.teardownIRQParity();}
     {Ath10kPCIDevice d;d.pci.sources={1};d.pci.config[4]=7;d.pci.config[0x52]=1;assert(d.prepareIRQParity());d._dmaQuarantine=true;
-     d.pci.config[4]&=~UInt16(4);d.teardownIRQParity();assert(d._intxConfigChanged && (d.pci.config[4]&0x400) && !(d.pci.config[4]&4) && !(d.pci.config[0x52]&1));}
+     d.pci.config[4]&=~UInt16(4);d.teardownIRQParity();assert(!d._intxConfigChanged && (d.pci.config[4]&0x400) && !(d.pci.config[4]&4) && !(d.pci.config[0x52]&1));}
     puts("IRQ fallback passed: actual MSI preference, absent/registration/enable failure to INTx, configuration readback, no source, rollback after filter handoff and bus-master quarantine preserved.");
 }

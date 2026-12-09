@@ -21,7 +21,8 @@ public:
  Ath10k::WMIInitState _wmiEvents{};
  struct {UInt8 mac[6]{2,1,2,3,4,5};UInt32 requestedChainMask=3;} _wmiInit;
  struct {UInt32 htCapability=1,vhtCapability=0,rfChains=1;Ath10k::HTCCreditState credits{};} _wmi;
- bool _networkLinkUp=false,_networkEnabled=true;
+ bool _networkLinkUp=false,_networkEnabled=true,blocked=false;
+ bool powerIOBlocked(){return blocked;}
  IOUserClient *_controlOwner=nullptr;
  static IOReturn controlAction(OSObject *,void *,void *,void *,void *);
  Ath10kPCIDevice(){_wmiScan.completed=true;}
@@ -59,7 +60,7 @@ static void extensionTests(){
  assert(d._wmiScan.scanCountryValid && d._wmiScan.scanCountry[0]=='U' && d._wmiScan.scanCountry[1]=='S');
  assert(d._wmiBSS.count==1 && d._wmiBSS.entries[0].ssidLength==1 && d._wmiBSS.entries[0].ssid[0]=='K');
  d._wmiScan.completed=true;
- r.index=1;assert(call(SecurityHold)==0 && s.eapolPause);
+ r.length=0;r.index=1;assert(call(SecurityHold)==0 && s.eapolPause);
  r.index=0;assert(call(SecurityHold)==0 && !s.eapolPause && s.txWakePending);
  r.length=56;r.data[48]=AthSecurity::cipherCCMP;r.data[49]=1;memset(r.data,0x25,16);memset(r.data+16,0x45,16);
  s.groupCipher=AthSecurity::cipherCCMP;
@@ -76,11 +77,19 @@ static void extensionTests(){
  memcpy(s.installedGroups[1],r.data+16,32);s.groupInstalled[1]=true;s.groupIndex=1;
  assert(call(RekeyGroup)==kIOReturnBadArgument);memset(r.data,0x26,16);
  assert(call(RekeyPair)==0 && s.rekeyKind==2 && s.rekeySkipGroup && s.securityPhase==1);
- assert(call(Cancel)==0 && s.cancelRequested && d._wmiLive.active);
+ r.length=0;assert(call(Cancel)==0 && s.cancelRequested && d._wmiLive.active);
 }
 
 int main(){
  extensionTests();
+ // Fresh requests must reject invalid indices/lengths before mutating state.
+ {using namespace AthControl;Ath10kPCIDevice x;IOUserClient c;Request q{};Response out{};
+ auto invoke=[&](Operation op){q.operation=op;return x.controlAction(&x,&c,&q,&out,nullptr);};
+ q.length=1;assert(invoke(Status)==kIOReturnBadArgument);assert(invoke(Scan)==kIOReturnBadArgument);
+ q.length=0;q.index=1;assert(invoke(Info)==kIOReturnBadArgument);assert(invoke(Restart)==kIOReturnBadArgument);
+ q.index=0;x.blocked=true;assert(invoke(Status)==0);assert(invoke(Scan)==kIOReturnNotReady);
+ assert(invoke(WiFiEnabled)==kIOReturnNotReady && x._networkEnabled);
+ }
  using namespace AthControl;
  Ath10kPCIDevice d;IOUserClient a,b;Request r{};Response o{};
  auto call=[&](Operation op,IOUserClient *who=nullptr){if(!who)who=&a;r.operation=op;return d.controlAction(&d,who,&r,&o,nullptr);};
@@ -102,7 +111,7 @@ int main(){
  r.length=9;r.data[0]=1;memcpy(r.data+2,ap.bssid,6);r.data[8]='T';
  assert(call(Connect)==0 && d._controlOwner==&a);
  assert(call(Connect,&b)==kIOReturnExclusiveAccess);
- assert(call(Abort,&b)==kIOReturnNotPermitted);
+ r.length=0;assert(call(Abort,&b)==kIOReturnNotPermitted);
  d._connection.stage=Ath10k::LinkStage::Connected;d._connection.secure=true;d._connection.groupCipher=AthSecurity::cipherCCMP;
  assert(call(ReceiveEAPOL)==kIOReturnNotReady);
  auto &s=d._connection;s.eapolCount=1;s.eapolLength[0]=20;s.eapolFrames[0][0]=42;
@@ -111,7 +120,7 @@ int main(){
  r.length=56;r.data[48]=AthSecurity::cipherCCMP;r.data[49]=4;assert(call(InstallKeys)==kIOReturnBadArgument);
  r.data[49]=1;r.data[50]=9;assert(call(InstallKeys)==0 && s.securityPhase==1 && s.groupPN[0]==9);
  assert(call(InstallKeys)==kIOReturnBadArgument);
- assert(call(Authorize)==kIOReturnNotReady);
+ r.length=0;assert(call(Authorize)==kIOReturnNotReady);
  s.securityPhase=3;s.lastTxEAPOL=true;s.txComplete=true;s.txOwned=true;
  assert(call(Authorize)==kIOReturnNotReady);s.txOwned=false;s.txStatus=1;
  assert(call(Authorize)==kIOReturnNotReady);s.txStatus=0;
@@ -126,12 +135,12 @@ int main(){
  s.maintenance.step=8;assert(call(SendEAPOL)==kIOReturnBusy && !s.txOwned && d._wmiLive.active);s.maintenance.step=0;
  assert(call(SendEAPOL)==0 && s.txOwned);
  d.controlAction(&d,&b,nullptr,nullptr,nullptr);assert(d._wmiLive.active);
- assert(call(Disconnect,&b)==kIOReturnNotPermitted);
+ r.length=0;assert(call(Disconnect,&b)==kIOReturnNotPermitted);
  s.portAuthorized=false;assert(call(Disconnect)==kIOReturnBusy);
  s.portAuthorized=true;s.txOwned=false;
  assert(call(Disconnect)==0 && d._wmiLive.active && !d._networkLinkUp);
  assert(call(Status)==0 && (o.flags&64) && (o.flags&128));
- assert(call(Connect,&b)==kIOReturnBusy);
+ r.length=9;assert(call(Connect,&b)==kIOReturnBusy);
  d.controlAction(&d,&a,nullptr,nullptr,nullptr);assert(d._wmiLive.active && !d._controlOwner);
  // The production service releases ownership only after firmware teardown.
  Ath10k::resetDisconnected(s);r={};r.length=9;r.data[0]=1;memcpy(r.data+2,ap.bssid,6);r.data[8]='T';assert(call(Connect,&b)==0 && d._controlOwner==&b);

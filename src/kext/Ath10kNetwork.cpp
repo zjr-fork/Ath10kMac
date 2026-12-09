@@ -291,7 +291,11 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kAPVHTOperationPresent",_connection.ap.vhtOperation);
     setProperty("Ath10kAPVHTRxMap",Ath10k::htcReadLE16(_connection.ap.vht+4),32);
     setProperty("Ath10kAPVHTTxMap",Ath10k::htcReadLE16(_connection.ap.vht+8),32);
-    setProperty("Ath10kAPVHTBasicMap",Ath10k::htcReadLE16(_connection.ap.vhtOp+3),32);
+    const UInt16 apVHTBasic=Ath10k::htcReadLE16(_connection.ap.vhtOp+3);
+    setProperty("Ath10kAPVHTBasicMap",apVHTBasic,32);
+    const UInt32 apVHTBasicRequiredNSS=(_connection.ap.vhtPresent && _connection.ap.vhtOperation)?
+        Ath10k::vhtBasicRequiredNSS(apVHTBasic):0;
+    setProperty("Ath10kAPVHTBasicRequiredNSS",apVHTBasicRequiredNSS,32);
     setProperty("Ath10kAPHTCaps",Ath10k::htcReadLE16(_connection.ap.ht),32);
     setProperty("Ath10kAPHTAmpduExponent",_connection.ap.ht[2]&3,32);
     setProperty("Ath10kAPHTMPDUDensity",(_connection.ap.ht[2]>>2)&7,32);
@@ -331,10 +335,12 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kDataTxStallManagement",_connection.stallManagement,32);
     setProperty("Ath10kDataTxStallFirmwarePause",_connection.stallFirmwarePause,32);
     setProperty("Ath10kDataTxStallSlots",_connection.stallSlots,32);
+    setProperty("Ath10kDataTxStallOther",_connection.stallOther,32);
     const char *drops[]={"Ath10kRxDropStatus","Ath10kRxDropIntegrity","Ath10kRxDropLength","Ath10kRxDropPeer",
         "Ath10kRxDropDecap","Ath10kRxDropAggregate","Ath10kRxDropSecurity","Ath10kRxDropReplay","Ath10kRxDropKey",
         "Ath10kRxDropPlaintext","Ath10kRxDropAllocation","Ath10kRxDropPort","Ath10kRxDropEAPOL",
-        "Ath10kRxDropFragment","Ath10kRxDropDuplicate"};
+        "Ath10kRxDropFragment","Ath10kRxDropDuplicate","Ath10kRxDropFirmwareDiscard"};
+    static_assert(sizeof(drops)/sizeof(drops[0])==Ath10k::ConnectionState::DropCount,"RX drop property table mismatch");
     for(UInt32 i=0;i<Ath10k::ConnectionState::DropCount;++i)setProperty(drops[i],_connection.rxReasons[i],32);
     setProperty("Ath10kRxLastDropReason",drops[_connection.rxLastReason]);
     auto &security=_connection.rxSecurity;
@@ -430,9 +436,12 @@ UInt32 Ath10kPCIDevice::outputPacket(mbuf_t packet,void *)
     if(Ath10k::dataTXBlocked(_connection)){
         _dataTXStalled=true;
         ++_connection.dataStalls;
-        if(_connection.txOwned || _connection.eapolPause || !_connection.portAuthorized)++_connection.stallManagement;
-        else if(_connection.txPauseMask)++_connection.stallFirmwarePause;
-        else ++_connection.stallSlots;
+        switch(Ath10k::dataTXStallReason(_connection)){
+            case Ath10k::DataTxStallReason::Management:++_connection.stallManagement;break;
+            case Ath10k::DataTxStallReason::FirmwarePause:++_connection.stallFirmwarePause;break;
+            case Ath10k::DataTxStallReason::Slots:++_connection.stallSlots;break;
+            case Ath10k::DataTxStallReason::Other:++_connection.stallOther;break;
+        }
         return kIOReturnOutputStall;
     }
     UInt32 length=static_cast<UInt32>(mbuf_pkthdr_len(packet));
@@ -466,7 +475,7 @@ UInt32 Ath10kPCIDevice::outputPacket(mbuf_t packet,void *)
     }
     return kIOReturnOutputSuccess;
 }
-void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data,UInt8 status,UInt16 peer,UInt16 indicatedLength,UInt32 availableBytes)
+void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data,UInt8 status,UInt16 peer,UInt16 indicatedLength,UInt32 availableBytes,bool discardFlagSource)
 {
     if(_connection.disconnect!=Ath10k::DisconnectStage::None || !_networkEnabled || !_networkInterface || _connection.stage!=Ath10k::LinkStage::Connected)return;
     if(!data || availableBytes<300){_rxBatch.failed=true;Ath10k::rxDrop(_connection,Ath10k::ConnectionState::Length);return;}
@@ -485,7 +494,7 @@ void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data,UInt8 status,UInt16 pee
             _rxBatch.failed=true;Ath10k::rxDrop(_connection,Ath10k::ConnectionState::Decap);return;}
         data=_rxNormalized;availableBytes=normalized;indicatedLength=0;
     }
-    if(!Ath10k::appendRXBatch(_connection,_rxBatch,data,availableBytes,status,peer,indicatedLength)){
+    if(!Ath10k::appendRXBatch(_connection,_rxBatch,data,availableBytes,status,peer,indicatedLength,discardFlagSource)){
         setProperty("Ath10kDataRxLastAttention",Ath10k::connLE32(data+4),32);
         setProperty("Ath10kDataRxLastDecap",(Ath10k::connLE32(data+32)>>8)&3,32);
         setProperty("Ath10kDataRxLastDescriptorLength",Ath10k::connLE32(data+24)&0x3fff,32);

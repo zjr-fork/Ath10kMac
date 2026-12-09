@@ -19,6 +19,17 @@ public:
 };
 
 int main(){
+    {
+        Ath10k::ConnectionState s{};s.stage=Ath10k::LinkStage::Connected;s.portAuthorized=true;
+        s.maintenance.blocked=true;
+        assert(Ath10k::dataTXBlocked(s) && Ath10k::dataTXStallReason(s)==Ath10k::DataTxStallReason::Other);
+        s.maintenance.blocked=false;s.dataPending=Ath10k::kDataTxSlots;
+        assert(Ath10k::dataTXBlocked(s) && Ath10k::dataTXStallReason(s)==Ath10k::DataTxStallReason::Slots);
+        s.dataPending=0;s.txPauseMask=1;
+        assert(Ath10k::dataTXStallReason(s)==Ath10k::DataTxStallReason::FirmwarePause);
+        s.eapolPause=true;
+        assert(Ath10k::dataTXStallReason(s)==Ath10k::DataTxStallReason::Management);
+    }
     // Firmware retains one payload while newer traffic completes normally.
     // Age alone must not reset the driver, free DMA, or reuse this ID/buffer.
     {
