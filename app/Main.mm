@@ -8,6 +8,8 @@
 #include <unistd.h>
 #include "../src/shared/Ath10kControl.hpp"
 #include "../src/shared/Ath10kSupplicant.hpp"
+#include "Ath10kAppWire.hpp"
+#import "Ath10kSSID.h"
 // UI strings resolve from en.lproj/zh-Hans.lproj using the system language.
 static NSString *L(NSString *key){return NSLocalizedString(key,nil);}
 static NSString *ErrorText(const char *error){if(!error||!*error)return nil;NSString *key=[NSString stringWithUTF8String:error];return key.length?L(key):nil;}
@@ -186,8 +188,10 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  AthSecurity::Supplicant<MacCrypto> _supplicant;
  uint8_t _pending[160];size_t _pendingLength;
  uint8_t _pendingRekeyKeys[AthSecurity::Supplicant<MacCrypto>::keyPayloadLength];uint32_t _pendingRekeyOperation;
- NSString *_pendingSSID,*_passwordForSave,*_connectedSSID;
- NSString *_pendingSwitchSSID,*_pendingSwitchPassword;
+ NSData *_pendingSSID,*_connectedSSID,*_pendingSwitchSSID;
+ AthApp::NetworkSecurity _connectedSecurity,_pendingSwitchSecurity;
+ NSString *_passwordForSave,*_pendingSwitchPassword;
+ BOOL _stationDFS;
  NSTimeInterval _scanStartedAt,_pendingEAPOLSince;
  NSTimeInterval _wakeNextCheckAt,_wakeDeadline;
  NSTimeInterval _lastPanelScanAt,_panelScanRetryAt;
@@ -215,8 +219,8 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 -(void)fillScanCountry:(AthControl::Request &)request;
 -(NSAttributedString *)networkTitleForSSID:(NSString *)ssid needsPassword:(BOOL)needsPassword width:(CGFloat)width;
 -(BOOL)networkData:(NSData *)candidate isBetterThan:(NSData *)current;
--(NSInteger)rowIndexForSSID:(NSString *)ssid;
--(void)selectNetworkForSSID:(NSString *)ssid;
+-(NSInteger)rowIndexForSSID:(NSData *)ssid security:(AthApp::NetworkSecurity)security;
+-(BOOL)selectNetworkForSSID:(NSData *)ssid security:(AthApp::NetworkSecurity)security;
 -(void)selectNetworkData:(NSData *)data;
 -(void)copySelectedNetworkDetails:(id)sender;
 @end
@@ -228,7 +232,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  AthControl::Request empty{};if(!input)input=&empty;input->operation=op;
  AthControl::Response temporary{};if(!output)output=&temporary;
  size_t size=sizeof(*output);kern_return_t r=IOConnectCallStructMethod(_driver,0,input,sizeof(*input),output,&size);
- if(r==KERN_SUCCESS && (size!=sizeof(*output)||output->version!=AthControl::version))return kIOReturnBadMessageID;
+ if(r==KERN_SUCCESS && (size!=sizeof(*output)||output->version!=AthControl::version||output->length>sizeof(output->data)))return kIOReturnBadMessageID;
  return r;
 }
 -(void)fail:(NSString *)message {
@@ -247,31 +251,30 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  if(_driver){_connect.enabled=!_waitingForDriver&&!_wakeRecoveryPending;_networks.enabled=YES;_password.enabled=YES;_refresh.enabled=YES;}
  [self updateMenuProgress:message];[self rebuildStatusMenu];
 }
--(NSString *)ssidForRow:(const uint8_t *)b {
- NSString *ssid=[[NSString alloc] initWithBytes:b+8 length:b[0] encoding:NSUTF8StringEncoding];
- return ssid.length?ssid:nil;
+-(NSData *)ssidForRow:(const uint8_t *)b {
+ return b[0]?[NSData dataWithBytes:b+8 length:b[0]]:nil;
+}
+-(void)refreshStationDFS {
+ AthControl::Response info{};
+ _stationDFS=![self call:AthControl::Info request:nullptr response:&info] && AthApp::stationDFS(info);
 }
 -(NSString *)securityForRow:(const uint8_t *)b length:(NSUInteger)length {
- if(!b[1])return L(@"Open");
- if(!b[41]||length<44)return L(@"Unsupported security");
- const uint16_t n=AthSecurity::le16(b+42);
- if(n>length-44)return L(@"Unsupported security");
- const uint8_t group=AthSecurity::wpa2GroupCipher(b+44,n);
- return group==AthSecurity::cipherTKIP?L(@"WPA2 AES · TKIP group"):L(@"WPA2 AES");
+ AthApp::BSSView view;if(!view.parse(b,length))return L(@"Unsupported security");
+ const auto security=AthApp::networkSecurity(b,length);
+ if(security==AthApp::Open)return L(@"Open");
+ if(security==AthApp::WPA2CCMP)return L(@"WPA2 AES");
+ if(security==AthApp::WPA2TKIPGroup)return L(@"WPA2 AES · TKIP group");
+ return L(@"Unsupported security");
 }
--(NSDictionary *)keychainQueryForSSID:(NSString *)ssid {
- return @{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
-          (__bridge id)kSecAttrService:@"br.com.jonasw8.Ath10kConnectivity",
-          (__bridge id)kSecAttrAccount:ssid};
-}
--(NSString *)savedPasswordForSSID:(NSString *)ssid {
+-(NSDictionary *)keychainQueryForSSID:(NSData *)ssid {return SSIDKeychainQuery(ssid);}
+-(NSString *)savedPasswordForSSID:(NSData *)ssid {
  NSMutableDictionary *query=[[self keychainQueryForSSID:ssid] mutableCopy];
  query[(__bridge id)kSecReturnData]=@YES;query[(__bridge id)kSecMatchLimit]=(__bridge id)kSecMatchLimitOne;
  CFTypeRef result=nullptr;OSStatus status=SecItemCopyMatching((__bridge CFDictionaryRef)query,&result);
  if(status!=errSecSuccess||!result)return nil;
  NSData *data=CFBridgingRelease(result);return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
--(BOOL)savePassword:(NSString *)password forSSID:(NSString *)ssid {
+-(BOOL)savePassword:(NSString *)password forSSID:(NSData *)ssid {
  NSData *data=[password dataUsingEncoding:NSUTF8StringEncoding];if(!data.length)return NO;
  NSDictionary *query=[self keychainQueryForSSID:ssid];
  NSDictionary *values=@{(__bridge id)kSecValueData:data};
@@ -279,40 +282,56 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  if(status==errSecItemNotFound){NSMutableDictionary *item=[query mutableCopy];[item addEntriesFromDictionary:values];item[(__bridge id)kSecAttrAccessible]=(__bridge id)kSecAttrAccessibleWhenUnlocked;status=SecItemAdd((__bridge CFDictionaryRef)item,nullptr);}
  return status==errSecSuccess;
 }
--(void)deleteSavedPasswordForSSID:(NSString *)ssid {
- if(ssid.length)SecItemDelete((__bridge CFDictionaryRef)[self keychainQueryForSSID:ssid]);
+-(OSStatus)deleteSavedPasswordForSSID:(NSData *)ssid {
+ if(!ssid.length)return errSecParam;
+ return SecItemDelete((__bridge CFDictionaryRef)[self keychainQueryForSSID:ssid]);
 }
--(NSArray<NSString *> *)savedNetworks {
+-(NSArray<NSDictionary *> *)savedProfiles {
  NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
- NSArray *stored=[defaults arrayForKey:@"Ath10kSavedNetworks"];
- if(stored.count)return [stored filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(id value,NSDictionary *bindings){(void)bindings;return [value isKindOfClass:NSString.class]&&[(NSString *)value length]>0;}]];
- NSString *legacy=[defaults stringForKey:@"Ath10kLastSSID"];
- return legacy.length?@[legacy]:@[];
+ return SSIDVersionedProfiles([defaults objectForKey:@"Ath10kNetworkProfiles"],[defaults arrayForKey:@"Ath10kSavedNetworks"],[defaults objectForKey:@"Ath10kLastSSID"]);
 }
--(void)prioritizeSSID:(NSString *)ssid {
- if(!ssid.length)return;
- NSMutableArray<NSString *> *profiles=[[self savedNetworks] mutableCopy];[profiles removeObject:ssid];[profiles insertObject:ssid atIndex:0];
- [NSUserDefaults.standardUserDefaults setObject:profiles forKey:@"Ath10kSavedNetworks"];
- [NSUserDefaults.standardUserDefaults setObject:ssid forKey:@"Ath10kLastSSID"];
+-(AthApp::NetworkSecurity)savedSecurity:(NSData *)ssid {
+ return static_cast<AthApp::NetworkSecurity>(SSIDProfileSecurity([self savedProfiles],ssid));
 }
--(void)forgetSSID:(NSString *)ssid {
- if(!ssid.length)return;
- [self deleteSavedPasswordForSSID:ssid];NSMutableArray<NSString *> *profiles=[[self savedNetworks] mutableCopy];[profiles removeObject:ssid];
+-(NSArray<NSData *> *)savedNetworks {
+ NSMutableArray<NSData *> *ssids=[NSMutableArray array];
+ for(NSDictionary *profile in [self savedProfiles])[ssids addObject:profile[@"ssid"]];return ssids;
+}
+-(void)storeProfiles:(NSArray<NSDictionary *> *)profiles {
  NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
- if(profiles.count){[defaults setObject:profiles forKey:@"Ath10kSavedNetworks"];[defaults setObject:profiles.firstObject forKey:@"Ath10kLastSSID"];}
- else{[defaults removeObjectForKey:@"Ath10kSavedNetworks"];[defaults removeObjectForKey:@"Ath10kLastSSID"];}
+ // An explicit empty array is authoritative: never resurrect legacy profiles.
+ [defaults setObject:profiles forKey:@"Ath10kNetworkProfiles"];
+ [defaults removeObjectForKey:@"Ath10kSavedNetworks"];[defaults removeObjectForKey:@"Ath10kLastSSID"];
+}
+-(void)storeSavedNetworks:(NSArray<NSData *> *)ssids {
+ NSArray<NSDictionary *> *old=[self savedProfiles];NSMutableArray<NSDictionary *> *stored=[NSMutableArray array];
+ for(NSData *ssid in ssids)[stored addObject:@{@"version":@1,@"ssid":ssid,@"security":@(SSIDProfileSecurity(old,ssid))}];
+ [self storeProfiles:stored];
+}
+-(void)prioritizeSSID:(NSData *)ssid security:(AthApp::NetworkSecurity)security {
+ if(!ssid.length||!AthApp::usableSecurity(security))return;
+ NSMutableArray<NSDictionary *> *profiles=[NSMutableArray arrayWithObject:@{@"version":@1,@"ssid":ssid,@"security":@((NSUInteger)security)}];
+ for(NSDictionary *profile in [self savedProfiles])if(![profile[@"ssid"] isEqual:ssid])[profiles addObject:profile];
+ [self storeProfiles:profiles];
+}
+-(void)forgetSSID:(NSData *)ssid {
+ if(!ssid.length)return;
+ OSStatus status=[self deleteSavedPasswordForSSID:ssid];
+ if(!SSIDDeletionSucceeded(status)){
+  _statusHeading.stringValue=L(@"Could not forget network");_status.stringValue=[NSString stringWithFormat:L(@"Keychain could not delete the saved password (error %d). The saved network was retained. Please try again."),(int)status];
+  [self showWindow:nil];[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];return;
+ }
+ NSMutableArray<NSData *> *profiles=[[self savedNetworks] mutableCopy];[profiles removeObject:ssid];[self storeSavedNetworks:profiles];
  [self rebuildStatusMenu];
 }
--(NSInteger)rowIndexForSSID:(NSString *)ssid {
- for(NSUInteger i=0;i<_rows.count;++i){const uint8_t *b=static_cast<const uint8_t *>(_rows[i].bytes);if([[self ssidForRow:b] isEqualToString:ssid])return (NSInteger)i;}
+-(NSInteger)rowIndexForSSID:(NSData *)ssid security:(AthApp::NetworkSecurity)security {
+ for(NSUInteger i=0;i<_rows.count;++i){NSData *data=_rows[i];const uint8_t *b=static_cast<const uint8_t *>(data.bytes);
+  if([[self ssidForRow:b] isEqualToData:ssid] && AthApp::networkSecurity(b,data.length)==security)return (NSInteger)i;}
  return NSNotFound;
 }
--(void)selectNetworkForSSID:(NSString *)ssid {
- if(!ssid.length)return;
- NSArray<NSMenuItem *> *items=_networks.itemArray;
- for(NSUInteger i=0;i<items.count;++i){NSData *data=items[i].representedObject;
-  if([data isKindOfClass:NSData.class]&&[[self ssidForRow:(const uint8_t *)data.bytes] isEqualToString:ssid]){[_networks selectItemAtIndex:(NSInteger)i];_copyNetworkDetails.enabled=YES;return;}
- }
+-(BOOL)selectNetworkForSSID:(NSData *)ssid security:(AthApp::NetworkSecurity)security {
+ NSInteger row=[self rowIndexForSSID:ssid security:security];if(row==NSNotFound)return NO;
+ NSData *data=_rows[(NSUInteger)row];[self selectNetworkData:data];return _networks.selectedItem.representedObject==data;
 }
 -(void)selectNetworkData:(NSData *)data {
  if(!data)return;
@@ -324,12 +343,13 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  NSData *data=_networks.selectedItem.representedObject;
  if(![data isKindOfClass:NSData.class]||[_rows indexOfObjectIdenticalTo:data]==NSNotFound)return;
  _copyNetworkDetails.enabled=YES;
- const uint8_t *b=(const uint8_t *)data.bytes;NSString *ssid=[self ssidForRow:b]?:L(@"network");
- NSString *saved=b[1]?[self savedPasswordForSSID:ssid]:nil;_password.stringValue=saved?:@"";
- if(b[40]>=52&&b[40]<=144){_statusHeading.stringValue=L(@"Channel not supported");_status.stringValue=L(@"This preview cannot connect on DFS channels. Use channels 1–13, 36–48, or 149–165.");return;}
- if(b[1]&&!b[41]){_statusHeading.stringValue=L(@"Security not supported");_status.stringValue=L(@"This driver needs WPA2-Personal with AES/CCMP pairwise. TKIP is supported only for the group key; WPA3, required PMF, TKIP-only pairwise, and enterprise networks are unsupported.");return;}
+ const uint8_t *b=(const uint8_t *)data.bytes;NSData *ssid=[self ssidForRow:b];
+ NSString *saved=b[1]&&ssid?[self savedPasswordForSSID:ssid]:nil;_password.stringValue=saved?:@"";
+ [self refreshStationDFS];
+ if(!AthApp::channelSupported(b[40],_stationDFS)){_statusHeading.stringValue=L(@"Channel not supported");_status.stringValue=L(@"The driver has not enabled DFS association. Choose a non-DFS channel.");return;}
+ if(!AthApp::usableSecurity(AthApp::networkSecurity(b,data.length))){_statusHeading.stringValue=L(@"Security not supported");_status.stringValue=L(@"This driver needs WPA2-Personal with AES/CCMP pairwise. TKIP is supported only for the group key; WPA3, required PMF, TKIP-only pairwise, and enterprise networks are unsupported.");return;}
  _statusHeading.stringValue=L(@"Network selected");
- _status.stringValue=b[1]?[NSString stringWithFormat:L(@"Selected %@. Enter its WPA2 password if it is not saved in Keychain."),ssid]:[NSString stringWithFormat:L(@"Selected %@, an open network."),ssid];
+ _status.stringValue=b[1]?[NSString stringWithFormat:L(@"Selected %@. Enter its WPA2 password if it is not saved in Keychain."),SSIDDisplay(ssid)?:L(@"network")]:[NSString stringWithFormat:L(@"Selected %@, an open network."),SSIDDisplay(ssid)?:L(@"network")];
 }
 -(kern_return_t)openDriver {
  if(_driver)return KERN_SUCCESS;
@@ -392,6 +412,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   if(result==kIOReturnNotAttached||result==kIOReturnNotReady){_wakeNextCheckAt=now+1.0;return;}
   _wakeNextCheckAt=now+1.0;return;
  }
+ if(info.length<32){_wakeNextCheckAt=now+1.0;return;}
  uint32_t state=readLE32(info.data+28);
  if(state&1u){_wakeNextCheckAt=now+1.0;return;}
  if(state&2u){_wakeRecoveryPending=NO;_failed=YES;_statusHeading.stringValue=L(@"Wi-Fi recovery is blocked");_status.stringValue=L(@"The driver reports a DMA safety quarantine. It refused automatic restart; a full system restart may be required.");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];return;}
@@ -410,7 +431,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   if(status.flags&64u){_wakeNextCheckAt=now+1.0;return;}
   if(!_wakeScanIssued && _wakeDisconnectAttempts<3 && (status.flags&4u) && _session && !_manualDisconnect &&
      _remember.state==NSControlStateValueOn && _connectedSSID.length &&
-     [[self savedNetworks] containsObject:_connectedSSID] &&
+     AthApp::matchesSavedSecurity([self savedSecurity:_connectedSSID],_connectedSecurity) &&
      (!_secure || [self savedPasswordForSSID:_connectedSSID].length)){
    // Only tear down an owned link if credentials are available for a fresh
    // association. The driver's normal Disconnect path owns key/peer cleanup.
@@ -541,7 +562,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 -(void)updateMenuProgress:(NSString *)text {
  (void)text;
  if(_menuHeading){
-  NSString *summary=_failed?L(@"Wi-Fi needs attention"):(_wakeRecoveryPending?L(@"Restoring Wi-Fi after wake"):(_session?(_disconnecting?L(@"Disconnecting…"):(_menuShowsConnected?[NSString stringWithFormat:L(@"Connected to %@"),_connectedSSID?:L(@"network")]:[NSString stringWithFormat:L(@"Connecting to %@"),_connectedSSID?:L(@"network")])):L(@"Ath10k Wi-Fi")));
+  NSString *summary=_failed?L(@"Wi-Fi needs attention"):(_wakeRecoveryPending?L(@"Restoring Wi-Fi after wake"):(_session?(_disconnecting?L(@"Disconnecting…"):(_menuShowsConnected?[NSString stringWithFormat:L(@"Connected to %@"),SSIDDisplay(_connectedSSID)?:L(@"network")]:[NSString stringWithFormat:L(@"Connecting to %@"),SSIDDisplay(_connectedSSID)?:L(@"network")])):L(@"Ath10k Wi-Fi")));
   _menuHeading.title=TruncateMenuText(summary);
  }
  [self updateStatusIcon];
@@ -555,17 +576,24 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  NSMenu *menu=_statusMenu;
  if(!menu){menu=[[NSMenu alloc] initWithTitle:L(@"Ath10k Wi-Fi")];_statusMenu=menu;}
  [menu removeAllItems];
- NSString *summary=_failed?L(@"Wi-Fi needs attention"):(_wakeRecoveryPending?L(@"Restoring Wi-Fi after wake"):(_session?(_disconnecting?L(@"Disconnecting…"):(_menuShowsConnected?[NSString stringWithFormat:L(@"Connected to %@"),_connectedSSID?:L(@"network")]:[NSString stringWithFormat:L(@"Connecting to %@"),_connectedSSID?:L(@"network")])):L(@"Ath10k Wi-Fi")));
+ NSString *summary=_failed?L(@"Wi-Fi needs attention"):(_wakeRecoveryPending?L(@"Restoring Wi-Fi after wake"):(_session?(_disconnecting?L(@"Disconnecting…"):(_menuShowsConnected?[NSString stringWithFormat:L(@"Connected to %@"),SSIDDisplay(_connectedSSID)?:L(@"network")]:[NSString stringWithFormat:L(@"Connecting to %@"),SSIDDisplay(_connectedSSID)?:L(@"network")])):L(@"Ath10k Wi-Fi")));
  _menuHeading=[[NSMenuItem alloc] initWithTitle:TruncateMenuText(summary) action:nil keyEquivalent:@""];_menuHeading.enabled=NO;[menu addItem:_menuHeading];
  [menu addItem:NSMenuItem.separatorItem];
  if(_failed){NSMenuItem *retry=[[NSMenuItem alloc] initWithTitle:L(@"Retry Wi-Fi") action:@selector(retryConnection:) keyEquivalent:@""];retry.target=self;retry.enabled=_driver!=0;[menu addItem:retry];[menu addItem:NSMenuItem.separatorItem];}
- NSArray<NSString *> *profiles=[self savedNetworks];
- NSMutableArray<NSString *> *savedInRange=[NSMutableArray array];
- for(NSString *ssid in profiles)if([self rowIndexForSSID:ssid]!=NSNotFound)[savedInRange addObject:ssid];
+ NSArray<NSData *> *profiles=[self savedNetworks];
+ NSMutableArray<NSData *> *savedInRange=[NSMutableArray array];
+ for(NSData *ssid in profiles)for(NSData *data in _rows)if([[self ssidForRow:(const uint8_t *)data.bytes] isEqualToData:ssid]){[savedInRange addObject:ssid];break;}
  if(savedInRange.count){NSMenuItem *savedHeading=[[NSMenuItem alloc] initWithTitle:L(@"Saved Networks") action:nil keyEquivalent:@""];savedHeading.enabled=NO;[menu addItem:savedHeading];
-  for(NSString *ssid in savedInRange){NSInteger row=[self rowIndexForSSID:ssid];BOOL profileConnected=_menuShowsConnected&&[_connectedSSID isEqualToString:ssid];const uint8_t *b=static_cast<const uint8_t *>(_rows[(NSUInteger)row].bytes);uint32_t snr=_rows[(NSUInteger)row].length>=8?readLE32(b+_rows[(NSUInteger)row].length-8):0;double signal=SignalStrengthValue((int32_t)snr-95);NSMenuItem *profile=[[NSMenuItem alloc] initWithTitle:TruncateMenuText(ssid) action:nil keyEquivalent:@""];profile.view=[[WiFiMenuRowView alloc] initWithName:ssid signal:signal connected:profileConnected accessory:1 width:300];
-   NSMenu *actions=[[NSMenu alloc] initWithTitle:ssid];NSMenuItem *connect=[[NSMenuItem alloc] initWithTitle:L(@"Connect") action:@selector(connectSavedNetwork:) keyEquivalent:@""];connect.target=self;connect.representedObject=ssid;connect.enabled=YES;[actions addItem:connect];
-   NSMenuItem *preferred=[[NSMenuItem alloc] initWithTitle:L(@"Make Preferred") action:@selector(makePreferredNetwork:) keyEquivalent:@""];preferred.target=self;preferred.representedObject=ssid;preferred.state=[profiles.firstObject isEqualToString:ssid]?NSControlStateValueOn:NSControlStateValueOff;[actions addItem:preferred];
+  for(NSData *ssid in savedInRange){
+   const auto security=[self savedSecurity:ssid];NSInteger row=[self rowIndexForSSID:ssid security:security];
+   BOOL matching=AthApp::usableSecurity(security)&&row!=NSNotFound;
+   BOOL profileConnected=matching&&_menuShowsConnected&&[_connectedSSID isEqualToData:ssid]&&_connectedSecurity==security;
+   double signal=0;NSString *securityName=L(@"Security confirmation needed");
+   if(matching){NSData *data=_rows[(NSUInteger)row];const uint8_t *b=(const uint8_t *)data.bytes;AthApp::BSSView view;view.parse(b,data.length);signal=SignalStrengthValue((int32_t)view.snr-95);securityName=[self securityForRow:b length:data.length];}
+   NSString *profileTitle=[NSString stringWithFormat:@"%@ · %@",SSIDDisplay(ssid),securityName];
+   NSMenuItem *profile=[[NSMenuItem alloc] initWithTitle:TruncateMenuText(profileTitle) action:nil keyEquivalent:@""];profile.view=[[WiFiMenuRowView alloc] initWithName:TruncateMenuTextToWidth(profileTitle,220.0) signal:signal connected:profileConnected accessory:1 width:300];
+   NSMenu *actions=[[NSMenu alloc] initWithTitle:SSIDDisplay(ssid)];NSMenuItem *connect=[[NSMenuItem alloc] initWithTitle:L(@"Connect") action:@selector(connectSavedNetwork:) keyEquivalent:@""];connect.target=self;connect.representedObject=@{@"ssid":ssid,@"security":@((NSUInteger)security)};connect.enabled=matching;[actions addItem:connect];
+   NSMenuItem *preferred=[[NSMenuItem alloc] initWithTitle:L(@"Make Preferred") action:@selector(makePreferredNetwork:) keyEquivalent:@""];preferred.target=self;preferred.representedObject=ssid;preferred.state=[profiles.firstObject isEqualToData:ssid]?NSControlStateValueOn:NSControlStateValueOff;[actions addItem:preferred];
    [actions addItem:NSMenuItem.separatorItem];NSMenuItem *forget=[[NSMenuItem alloc] initWithTitle:L(@"Forget Network") action:@selector(forgetNetworkFromMenu:) keyEquivalent:@""];forget.target=self;forget.representedObject=ssid;[actions addItem:forget];profile.submenu=actions;[menu addItem:profile];
   }
   [menu addItem:NSMenuItem.separatorItem];
@@ -588,16 +616,17 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  [menu addItem:section];
  if(!_rows.count){NSMenuItem *empty=[[NSMenuItem alloc] initWithTitle:L(@"Scan to find networks") action:nil keyEquivalent:@""];empty.enabled=NO;[menu addItem:empty];}
  BOOL addedNearby=NO;NSUInteger nearbyCount=0;
- for(NSUInteger i=0;i<_rows.count&&nearbyCount<10;++i){const uint8_t *b=static_cast<const uint8_t *>(_rows[i].bytes);NSString *ssid=[self ssidForRow:b]?:L(@"Hidden network");
-  if([profiles containsObject:ssid])continue;
-  NSString *title=ssid;
+ for(NSUInteger i=0;i<_rows.count&&nearbyCount<10;++i){const uint8_t *b=static_cast<const uint8_t *>(_rows[i].bytes);NSData *ssid=[self ssidForRow:b];
+  const auto security=AthApp::networkSecurity(b,_rows[i].length);
+  if(ssid && [profiles containsObject:ssid] && AthApp::matchesSavedSecurity([self savedSecurity:ssid],security))continue;
+  NSString *title=[NSString stringWithFormat:@"%@ · %@",SSIDDisplay(ssid)?:L(@"Hidden network"),[self securityForRow:b length:_rows[i].length]];
   NSString *displayTitle=TruncateMenuTextToWidth(title,220.0);
-  BOOL checked=_menuShowsConnected&&[_connectedSSID isEqualToString:ssid];
-  uint32_t snr=_rows[i].length>=8?readLE32(b+_rows[i].length-8):0;
+  BOOL checked=_menuShowsConnected&&[_connectedSSID isEqualToData:ssid]&&_connectedSecurity==security;
+  AthApp::BSSView view;view.parse(b,_rows[i].length);uint32_t snr=view.snr;
   double signal=SignalStrengthValue((int32_t)snr-95);
   NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:displayTitle action:@selector(selectNetworkFromMenu:) keyEquivalent:@""];
   item.view=[[WiFiMenuRowView alloc] initWithName:displayTitle signal:signal connected:checked accessory:(b[1]?2:0) width:300];
-  item.target=self;item.representedObject=_rows[i];item.enabled=!b[1]||b[41];[menu addItem:item];addedNearby=YES;++nearbyCount;
+  item.target=self;item.representedObject=_rows[i];item.enabled=AthApp::usableSecurity(security);[menu addItem:item];addedNearby=YES;++nearbyCount;
  }
  if(_rows.count&&!addedNearby){NSMenuItem *empty=[[NSMenuItem alloc] initWithTitle:L(@"No other networks nearby") action:nil keyEquivalent:@""];empty.enabled=NO;[menu addItem:empty];}
  [menu addItem:NSMenuItem.separatorItem];
@@ -608,13 +637,19 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  menu.minimumWidth=300.0;menu.delegate=self;_statusMenu=menu;_statusItem.menu=menu;[self updateStatusIcon];
 }
 -(void)connectSavedNetwork:(NSMenuItem *)sender {
- NSString *ssid=sender.representedObject;if(!ssid.length)return;
- NSInteger index=[self rowIndexForSSID:ssid];if(index==NSNotFound)return;
- [self selectNetworkForSSID:ssid];const uint8_t *b=static_cast<const uint8_t *>(_rows[(NSUInteger)index].bytes);
+ NSDictionary *profile=sender.representedObject;if(![profile isKindOfClass:NSDictionary.class])return;
+ NSData *ssid=SSIDFromProfile(profile[@"ssid"]);if(!ssid.length)return;
+ const auto security=[self savedSecurity:ssid];if(!AthApp::usableSecurity(security)||[profile[@"security"] unsignedIntegerValue]!=(NSUInteger)security)return;
+ NSInteger index=[self rowIndexForSSID:ssid security:security];if(index==NSNotFound)return;
+ if(![self selectNetworkForSSID:ssid security:security])return;const uint8_t *b=static_cast<const uint8_t *>(_rows[(NSUInteger)index].bytes);
  if(b[1]){NSString *password=[self savedPasswordForSSID:ssid];_password.stringValue=password?:@"";if(!password.length){[self showWindow:nil];[_window makeFirstResponder:_password];_statusHeading.stringValue=L(@"Password needed");_status.stringValue=L(@"Enter the password for this saved WPA2 network, then connect.");return;}}
  [self connect:nil];
 }
--(void)makePreferredNetwork:(NSMenuItem *)sender {[self prioritizeSSID:sender.representedObject];[self rebuildStatusMenu];}
+-(void)makePreferredNetwork:(NSMenuItem *)sender {
+ NSData *ssid=SSIDFromProfile(sender.representedObject);NSMutableArray<NSData *> *profiles=[[self savedNetworks] mutableCopy];
+ if(!ssid || ![profiles containsObject:ssid])return;
+ [profiles removeObject:ssid];[profiles insertObject:ssid atIndex:0];[self storeSavedNetworks:profiles];[self rebuildStatusMenu];
+}
 -(void)forgetNetworkFromMenu:(NSMenuItem *)sender {[self forgetSSID:sender.representedObject];}
 -(void)retryConnection:(NSMenuItem *)sender {
  (void)sender;if(!_driver||!_failed)return;
@@ -634,8 +669,8 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 }
 -(void)selectNetworkFromMenu:(NSMenuItem *)sender {
  NSData *data=sender.representedObject;if(![data isKindOfClass:NSData.class]||[_rows indexOfObjectIdenticalTo:data]==NSNotFound)return;
- [self selectNetworkData:data];const uint8_t *b=(const uint8_t *)data.bytes;
- if(b[1]){NSString *ssid=[self ssidForRow:b];NSString *saved=ssid?[self savedPasswordForSSID:ssid]:nil;_password.stringValue=saved?:@"";
+ [self selectNetworkData:data];if(_networks.selectedItem.representedObject!=data)return;const uint8_t *b=(const uint8_t *)data.bytes;
+ if(b[1]){NSData *ssid=[self ssidForRow:b];NSString *saved=ssid?[self savedPasswordForSSID:ssid]:nil;_password.stringValue=saved?:@"";
   if(saved.length){_password.stringValue=saved;[self connect:nil];}
   else{[self showWindow:nil];[_window makeFirstResponder:_password];_statusHeading.stringValue=L(@"Password needed");_status.stringValue=L(@"Enter the password for this WPA2 network, then click Connect.");}
  }else [self connect:nil];
@@ -646,11 +681,11 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 -(void)copySelectedNetworkDetails:(id)sender {
  (void)sender;NSData *data=_networks.selectedItem.representedObject;
  if(![data isKindOfClass:NSData.class]||data.length<44||[_rows indexOfObjectIdenticalTo:data]==NSNotFound)return;
- const uint8_t *b=static_cast<const uint8_t *>(data.bytes);uint16_t rsnLength=AthSecurity::le16(b+42);
- if(rsnLength>257||data.length<44+rsnLength)return;
+ const uint8_t *b=static_cast<const uint8_t *>(data.bytes);AthApp::BSSView view;
+ if(!view.parse(b,data.length))return;uint16_t rsnLength=view.rsnLength;
  NSMutableString *rsn=[NSMutableString stringWithCapacity:rsnLength*2];
  for(NSUInteger i=0;i<rsnLength;++i)[rsn appendFormat:@"%02x",b[44+i]];
- NSString *ssid=[self ssidForRow:b]?:L(@"Hidden or binary SSID");
+ NSString *ssid=SSIDDisplay([self ssidForRow:b])?:L(@"Hidden or binary SSID");
  NSString *bssid=[NSString stringWithFormat:@"%02x:%02x:%02x:%02x:%02x:%02x",(unsigned)b[2],(unsigned)b[3],(unsigned)b[4],(unsigned)b[5],(unsigned)b[6],(unsigned)b[7]];
  NSString *security=b[1]?(b[41]?[NSString stringWithFormat:L(@"driver accepts %@"),[self securityForRow:b length:data.length]]:L(@"driver rejects this protected network")): L(@"open network");
  NSString *details=[NSString stringWithFormat:L(@"Ath10k selected-network security details\nSSID: %@\nBSSID: %@\nChannel: %u\nPrivacy: %@\nDriver classification: %@\nRSN IE length: %u\nRSN IE (hex): %@\n\nThis report contains no Wi-Fi password."),ssid,bssid,(unsigned)b[40],b[1]?L(@"protected"):L(@"open"),security,(unsigned)rsnLength,rsnLength?rsn:L(@"(none)")];
@@ -661,8 +696,10 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 -(void)rememberChanged:(id)sender {
  (void)sender;NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
  BOOL enabled=_remember.state==NSControlStateValueOn;[defaults setBool:enabled forKey:@"Ath10kRememberAndReconnect"];
- if(!enabled){for(NSString *ssid in [self savedNetworks])[self deleteSavedPasswordForSSID:ssid];[defaults removeObjectForKey:@"Ath10kSavedNetworks"];[defaults removeObjectForKey:@"Ath10kLastSSID"];
-  _statusHeading.stringValue=L(@"Automatic reconnect off");_status.stringValue=L(@"Saved networks and their Keychain passwords were removed.");
+ if(!enabled){NSArray<NSData *> *retained=SSIDProfilesAfterDeletion([self savedNetworks],^OSStatus(NSData *ssid){return [self deleteSavedPasswordForSSID:ssid];});
+  [self storeSavedNetworks:retained];
+  _statusHeading.stringValue=L(@"Automatic reconnect off");
+  _status.stringValue=retained.count?L(@"Some Keychain passwords could not be deleted. Their saved networks were retained. To retry, forget each network or turn automatic reconnect on and off again."):L(@"Saved networks and their Keychain passwords were removed.");
  }else{_statusHeading.stringValue=L(@"Ready to remember this network");_status.stringValue=L(@"After a successful connection, its password will be saved in your macOS Keychain for automatic reconnect.");}
  [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
 }
@@ -671,7 +708,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  if(_remember.state!=NSControlStateValueOn||!_pendingSSID.length){_statusHeading.stringValue=L(@"Connected");_status.stringValue=L(@"The link is up. macOS is requesting network settings; keep this app open while you use the connection.");_passwordForSave=nil;_pendingSSID=nil;[self updateMenuProgress:_status.stringValue];return;}
  if(_secure&&!_passwordForSave.length){_statusHeading.stringValue=L(@"Connected");_status.stringValue=L(@"Connected, but automatic reconnect could not save a password. You can enter it next time.");_passwordForSave=nil;_pendingSSID=nil;[self updateMenuProgress:_status.stringValue];return;}
  if(_secure&&![self savePassword:_passwordForSave forSSID:_pendingSSID]){_statusHeading.stringValue=L(@"Connected");_status.stringValue=L(@"Connected, but Keychain could not save the password. You can enter it next time.");_passwordForSave=nil;_pendingSSID=nil;[self updateMenuProgress:_status.stringValue];return;}
- [self prioritizeSSID:_pendingSSID];_statusHeading.stringValue=L(@"Connected");_status.stringValue=L(@"The link is up. macOS is requesting network settings; keep this app open while you use the connection.");
+ [self prioritizeSSID:_pendingSSID security:_connectedSecurity];_statusHeading.stringValue=L(@"Connected");_status.stringValue=L(@"The link is up. macOS is requesting network settings; keep this app open while you use the connection.");
  [self rebuildStatusMenu];
  _passwordForSave=nil;_pendingSSID=nil;
 }
@@ -843,29 +880,40 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  return title;
 }
 -(BOOL)networkData:(NSData *)candidate isBetterThan:(NSData *)current {
- if(!candidate.length||!current.length)return candidate.length>current.length;
  const uint8_t *a=static_cast<const uint8_t *>(candidate.bytes),*b=static_cast<const uint8_t *>(current.bytes);
+ AthApp::BSSView av,bv;if(!av.parse(a,candidate.length))return NO;if(!bv.parse(b,current.length))return YES;
  BOOL aSecure=!a[1]||a[41],bSecure=!b[1]||b[41];
- BOOL aNonDFS=!(a[40]>=52&&a[40]<=144),bNonDFS=!(b[40]>=52&&b[40]<=144);
- BOOL aUsable=aSecure&&aNonDFS,bUsable=bSecure&&bNonDFS;
+ BOOL aChannelSupported=AthApp::channelSupported(a[40],_stationDFS),bChannelSupported=AthApp::channelSupported(b[40],_stationDFS);
+ BOOL aUsable=aSecure&&aChannelSupported,bUsable=bSecure&&bChannelSupported;
  if(aUsable!=bUsable)return aUsable;
  if(aSecure!=bSecure)return aSecure;
- if(aNonDFS!=bNonDFS)return aNonDFS;
- uint32_t aSnr=candidate.length>=8?readLE32(a+candidate.length-8):0;
- uint32_t bSnr=current.length>=8?readLE32(b+current.length-8):0;
+ if(aChannelSupported!=bChannelSupported)return aChannelSupported;
+ uint32_t aSnr=av.snr,bSnr=bv.snr;
  return aSnr>bSnr;
 }
 -(void)loadNetworks {
  AthControl::Response st{};if([self call:AthControl::Status request:nullptr response:&st])return;
  if(!(st.flags&2)){_status.stringValue=L(@"The scan did not complete. Try Refresh List again.");return;}
- // The driver keeps one entry per BSSID; collapse equal SSIDs to one menu row,
- // preferring a BSS this preview can actually connect to and then the strongest signal.
+ AthControl::Response info{};
+ const bool haveInfo=![self call:AthControl::Info request:nullptr response:&info];
+ _stationDFS=haveInfo && AthApp::stationDFS(info);
+ if(haveInfo && AthApp::scanFailed(info)){
+  // A completed scan can now be a recoverable failure. Do not use partial
+  // results for automatic connection or present them as a successful scan.
+  [_rows removeAllObjects];[_networks removeAllItems];[_networks addItemWithTitle:L(@"Choose a network…")];_copyNetworkDetails.enabled=NO;
+  _refresh.enabled=YES;_refresh.title=L(@"Scan again");
+  _statusHeading.stringValue=(_session&&_menuShowsConnected&&!_disconnecting)?[NSString stringWithFormat:L(@"Connected to %@"),SSIDDisplay(_connectedSSID)?:L(@"Wi-Fi")]:L(@"Scan could not start");
+  _status.stringValue=L(@"The scan did not complete. Try Refresh List again.");
+  [self updateScanSpinner];[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];return;
+ }
+ // Group by raw SSID and authentication type; never merge open and protected rows.
  NSMutableDictionary<NSData *,NSData *> *best=[NSMutableDictionary dictionary];
  NSMutableArray<NSData *> *order=[NSMutableArray array];
  for(uint32_t i=0;i<st.count;++i){AthControl::Request q{};AthControl::Response r{};q.index=i;
-  if([self call:AthControl::BSS request:&q response:&r]||r.length<44)continue;
-  if(r.length>=4 && (readLE32(r.data+r.length-4)&2u))continue;
-  NSData *ssidKey=[NSData dataWithBytes:r.data+8 length:r.data[0]];
+  AthApp::BSSView view;
+  if([self call:AthControl::BSS request:&q response:&r]||!view.parse(r.data,r.length))continue;
+  if((view.flags&2u)||!r.data[0])continue;
+  NSData *ssidKey=SSIDNetworkIdentity([NSData dataWithBytes:r.data+8 length:r.data[0]],AthApp::networkSecurity(r.data,r.length));
   NSData *data=[NSData dataWithBytes:r.data length:r.length];
   NSData *existing=best[ssidKey];
   if(existing){
@@ -875,24 +923,26 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   }
  }
  NSData *previousSelection=_networks.selectedItem.representedObject;
- NSString *previousSSID=[previousSelection isKindOfClass:NSData.class]?[self ssidForRow:(const uint8_t *)previousSelection.bytes]:nil;
+ NSData *previousSSID=[previousSelection isKindOfClass:NSData.class]?[self ssidForRow:(const uint8_t *)previousSelection.bytes]:nil;
+ const auto previousSecurity=previousSSID?AthApp::networkSecurity((const uint8_t *)previousSelection.bytes,previousSelection.length):AthApp::Unknown;
  [_rows removeAllObjects];[_networks removeAllItems];[_networks addItemWithTitle:L(@"Choose a network…")];_copyNetworkDetails.enabled=NO;
  for(NSData *ssidKey in order){NSData *data=best[ssidKey];[_rows addObject:data];
   const uint8_t *b=static_cast<const uint8_t *>(data.bytes);
-  NSString *ssid=[[NSString alloc] initWithBytes:b+8 length:b[0] encoding:NSUTF8StringEncoding];
+  NSString *ssid=SSIDDisplay([self ssidForRow:b]);
   if(!ssid.length)ssid=L(@"Hidden or binary SSID");
-  NSString *displaySSID=TruncateMenuTextToWidth(ssid,MAX(120.0,_networks.frame.size.width-80.0));
+  NSString *securityName=[self securityForRow:b length:data.length];
+  NSString *displaySSID=[NSString stringWithFormat:@"%@ · %@",TruncateMenuTextToWidth(ssid,MAX(70.0,_networks.frame.size.width-200.0)),securityName];
   [_networks addItemWithTitle:displaySSID];NSMenuItem *item=_networks.itemArray.lastObject;
   item.representedObject=data;
   item.attributedTitle=[self networkTitleForSSID:displaySSID needsPassword:b[1] width:MAX(220.0,_networks.frame.size.width-20.0)];
  }
  // Keep the previous selection across refreshes; otherwise fall back to the connected network.
- if(previousSSID.length)[self selectNetworkForSSID:previousSSID];
- if(![_networks.selectedItem.representedObject isKindOfClass:NSData.class] && _connectedSSID.length)[self selectNetworkForSSID:_connectedSSID];
+ if(previousSSID.length)[self selectNetworkForSSID:previousSSID security:previousSecurity];
+ if(![_networks.selectedItem.representedObject isKindOfClass:NSData.class] && _connectedSSID.length)[self selectNetworkForSSID:_connectedSSID security:_connectedSecurity];
  _refresh.enabled=YES;_refresh.title=L(@"Scan again");
  const BOOL connectedNow=_session&&_menuShowsConnected&&!_disconnecting;
  if(connectedNow){
-  _statusHeading.stringValue=[NSString stringWithFormat:L(@"Connected to %@"),_connectedSSID?:L(@"Wi-Fi")];
+  _statusHeading.stringValue=[NSString stringWithFormat:L(@"Connected to %@"),SSIDDisplay(_connectedSSID)?:L(@"Wi-Fi")];
  }else{
   _statusHeading.stringValue=_rows.count?L(@"Ready to connect"):L(@"No networks found");
   _status.stringValue=_rows.count?@"":L(@"The scan finished without finding networks. Try scanning again.");
@@ -901,14 +951,20 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  [self updateMenuProgress:_status.stringValue];
  [self rebuildStatusMenu];
  if(!_manualDisconnect&&!_autoConnectAttempted&&_remember.state==NSControlStateValueOn){
-  NSArray<NSString *> *profiles=[self savedNetworks];BOOL nearby=NO;
-  for(NSString *preferredSSID in profiles){NSInteger index=[self rowIndexForSSID:preferredSSID];if(index==NSNotFound)continue;nearby=YES;
+  NSArray<NSData *> *profiles=[self savedNetworks];BOOL nearby=NO;
+  for(NSData *preferredSSID in profiles){
+   const auto savedSecurity=[self savedSecurity:preferredSSID];
+   for(NSData *row in _rows)if([[self ssidForRow:(const uint8_t *)row.bytes] isEqualToData:preferredSSID]){nearby=YES;break;}
+   if(!AthApp::usableSecurity(savedSecurity))continue;
+   NSInteger index=[self rowIndexForSSID:preferredSSID security:savedSecurity];if(index==NSNotFound)continue;
+   NSData *row=_rows[(NSUInteger)index];if(!AthApp::matchesSavedSecurity(savedSecurity,AthApp::networkSecurity((const uint8_t *)row.bytes,row.length)))continue;
    const uint8_t *b=static_cast<const uint8_t *>(_rows[(NSUInteger)index].bytes);
-   if((b[40]>=52&&b[40]<=144)||(b[1]&&!b[41]))continue;
+   if(!AthApp::channelSupported(b[40],_stationDFS)||(b[1]&&!b[41]))continue;
    if(b[1]){NSString *saved=[self savedPasswordForSSID:preferredSSID];if(!saved.length)continue;_password.stringValue=saved;}
-   _autoConnectAttempted=YES;[self selectNetworkForSSID:preferredSSID];_statusHeading.stringValue=L(@"Reconnecting");_status.stringValue=[NSString stringWithFormat:L(@"Reconnecting to %@, your highest-priority available saved network…"),preferredSSID];[self updateMenuProgress:_status.stringValue];[self connect:nil];return;
+   if(![self selectNetworkForSSID:preferredSSID security:savedSecurity])continue;
+   _autoConnectAttempted=YES;_statusHeading.stringValue=L(@"Reconnecting");_status.stringValue=[NSString stringWithFormat:L(@"Reconnecting to %@, your highest-priority available saved network…"),SSIDDisplay(preferredSSID)];[self updateMenuProgress:_status.stringValue];[self connect:nil];return;
   }
-  if(nearby){_statusHeading.stringValue=L(@"Saved network needs attention");_status.stringValue=L(@"A saved network is nearby, but its password is unavailable or its channel/security is unsupported. Choose another network or enter its password.");}
+  if(nearby){_statusHeading.stringValue=L(@"Saved network needs attention");_status.stringValue=L(@"Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password.");}
   else if(profiles.count){_statusHeading.stringValue=L(@"Waiting for saved network");_status.stringValue=L(@"None of your saved networks is in range. Scan again to retry automatic reconnect.");}
  }
  [self updateMenuProgress:_status.stringValue];
@@ -918,21 +974,24 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  NSData *selectedData=_networks.selectedItem.representedObject;
  if(![selectedData isKindOfClass:NSData.class]||[_rows indexOfObjectIdenticalTo:selectedData]==NSNotFound)return;
  const uint8_t *b=(const uint8_t *)selectedData.bytes;
- uint8_t channel=b[40];if(channel>=52 && channel<=144){_statusHeading.stringValue=L(@"Channel not supported");_status.stringValue=L(@"This preview cannot connect on DFS channels. Use channels 1–13, 36–48, or 149–165.");return;}
- if(b[1]&&!b[41]){_statusHeading.stringValue=L(@"Security not supported");_status.stringValue=L(@"This driver needs WPA2-Personal with AES/CCMP pairwise. TKIP is supported only for the group key; WPA3, required PMF, TKIP-only pairwise, and enterprise networks are unsupported.");return;}
+ AthApp::BSSView view;if(!view.parse(b,selectedData.length)||!b[0]||(view.flags&2u))return;
+ [self refreshStationDFS];
+ uint8_t channel=b[40];if(!AthApp::channelSupported(channel,_stationDFS)){_statusHeading.stringValue=L(@"Channel not supported");_status.stringValue=L(@"The driver has not enabled DFS association. Choose a non-DFS channel.");return;}
+ const auto selectedSecurity=AthApp::networkSecurity(b,selectedData.length);
+ if(!AthApp::usableSecurity(selectedSecurity)){_statusHeading.stringValue=L(@"Security not supported");_status.stringValue=L(@"This driver needs WPA2-Personal with AES/CCMP pairwise. TKIP is supported only for the group key; WPA3, required PMF, TKIP-only pairwise, and enterprise networks are unsupported.");return;}
  if(b[1]){NSData *password=[_password.stringValue dataUsingEncoding:NSUTF8StringEncoding];if(password.length<8||password.length>63){_status.stringValue=L(@"WPA2 passwords must be 8 to 63 bytes long.");return;}}
  if(_session||_disconnecting){
-  NSString *ssid=[self ssidForRow:b];if(!ssid.length)return;
-  _pendingSwitchSSID=[ssid copy];_pendingSwitchPassword=[_password.stringValue copy];
+  NSData *ssid=[self ssidForRow:b];if(!ssid.length)return;
+  _pendingSwitchSSID=[ssid copy];_pendingSwitchSecurity=selectedSecurity;_pendingSwitchPassword=[_password.stringValue copy];
   if(!_disconnecting){
    [self disconnect:nil];
    if(!_disconnecting){_pendingSwitchSSID=nil;_pendingSwitchPassword=nil;return;}
    _statusHeading.stringValue=L(@"Disconnecting…");
-   _status.stringValue=[NSString stringWithFormat:L(@"Disconnecting from %@ before connecting to %@…"),_connectedSSID?:L(@"the current network"),ssid];
+   _status.stringValue=[NSString stringWithFormat:L(@"Disconnecting from %@ before connecting to %@…"),SSIDDisplay(_connectedSSID)?:L(@"the current network"),SSIDDisplay(ssid)];
    [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
   }else{
    _statusHeading.stringValue=L(@"Disconnecting…");
-   _status.stringValue=[NSString stringWithFormat:L(@"Connecting to %@"),ssid];
+   _status.stringValue=[NSString stringWithFormat:L(@"Connecting to %@"),SSIDDisplay(ssid)];
    [self updateMenuProgress:_status.stringValue];
   }
   return;
@@ -949,7 +1008,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   uint8_t pmk[32]{},nonce[32]{};
   bool ok=CCKeyDerivationPBKDF(kCCPBKDF2,(const char *)password.bytes,password.length,b+8,b[0],kCCPRFHmacAlgSHA1,4096,pmk,32)==kCCSuccess;
   ok=ok && SecRandomCopyBytes(kSecRandomDefault,32,nonce)==errSecSuccess;
-  ok=ok && _supplicant.begin(pmk,nonce,status.local,b+2,b+44,AthSecurity::le16(b+42));
+  ok=ok && _supplicant.begin(pmk,nonce,status.local,b+2,b+44,view.rsnLength);
   AthSecurity::wipe(pmk,32);AthSecurity::wipe(nonce,32);_password.stringValue=@"";
   if(!ok){_status.stringValue=L(@"Could not start WPA2 negotiation.");_pendingSSID=nil;_passwordForSave=nil;return;}
  }
@@ -966,7 +1025,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   return;
  }
  _failed=NO;_keysSubmitted=NO;_m4Sent=NO;_authorized=NO;_pendingLength=0;[self clearRekeyState];
- _manualDisconnect=NO;_session=YES;_connectedSSID=_pendingSSID;[self selectNetworkForSSID:_connectedSSID];_statusHeading.stringValue=L(@"Connecting");_status.stringValue=L(@"Associating with the selected network…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
+ _manualDisconnect=NO;_session=YES;_connectedSSID=_pendingSSID;_connectedSecurity=selectedSecurity;[self selectNetworkForSSID:_connectedSSID security:_connectedSecurity];_statusHeading.stringValue=L(@"Connecting");_status.stringValue=L(@"Associating with the selected network…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
 }
 -(void)disconnect:(id)sender {
  (void)sender;if(_wakeRecoveryPending||!_session||_disconnecting)return;
@@ -1014,16 +1073,16 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  if(_disconnecting){
   if(status.flags&64)return;
   if(status.stage!=0){[self fail:L(@"Disconnect ended in an unexpected state. Check the diagnostics.")];return;}
-  NSString *switchSSID=_pendingSwitchSSID;NSString *switchPassword=_pendingSwitchPassword;
+  NSData *switchSSID=_pendingSwitchSSID;const auto switchSecurity=_pendingSwitchSecurity;NSString *switchPassword=_pendingSwitchPassword;
   _pendingSwitchSSID=nil;_pendingSwitchPassword=nil;
   _session=NO;_disconnecting=NO;_secure=NO;_keysSubmitted=NO;_m4Sent=NO;_authorized=NO;
   _connect.enabled=YES;_networks.enabled=YES;_password.enabled=YES;_remember.enabled=YES;_refresh.enabled=YES;_pendingSSID=nil;_passwordForSave=nil;_connectedSSID=nil;_menuShowsConnected=NO;
   _statusHeading.stringValue=L(@"Disconnected");_status.stringValue=L(@"Select a network and connect again. You do not need to reload the driver.");
   [self updateMenuProgress:_status.stringValue];
   if(switchSSID.length){
-   if([self rowIndexForSSID:switchSSID]!=NSNotFound){
-    [self selectNetworkForSSID:switchSSID];_password.stringValue=switchPassword?:@"";
-    _statusHeading.stringValue=L(@"Connecting");_status.stringValue=[NSString stringWithFormat:L(@"Connecting to %@"),switchSSID];
+   if([self selectNetworkForSSID:switchSSID security:switchSecurity]){
+   _password.stringValue=switchPassword?:@"";
+    _statusHeading.stringValue=L(@"Connecting");_status.stringValue=[NSString stringWithFormat:L(@"Connecting to %@"),SSIDDisplay(switchSSID)];
     [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
     [self connect:nil];
     return;
@@ -1121,7 +1180,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
   if(now-_lastSignalQueryAt>=2.0){
    AthControl::Response info{};
-   if(![self call:AthControl::Info request:nullptr response:&info])_signalDbm=(int32_t)readLE32(info.data+12);
+   if(![self call:AthControl::Info request:nullptr response:&info] && info.length>=16)_signalDbm=(int32_t)readLE32(info.data+12);
    _lastSignalQueryAt=now;
   }
  }

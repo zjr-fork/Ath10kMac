@@ -80,7 +80,225 @@ public:
 }
 
 #ifndef ATH10K_WMI_BSS_TEST
+static void cancelRingValidation(){
+    // Exercise the extracted production STOP_SCAN code, not a parallel model.
+    for(unsigned mode=0;mode<10;++mode){
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        assert(d._wmiScan.txConsumed && d._wmiScan.creditReturned && !d._wmiScan.txOwned);
+        d._wmiScan.cancelRequested=true;
+        auto &ring=d._ceSrcRings[3];auto &tx=d._wmiTxBuffer;
+        switch(mode){
+        case 0:d._regs.tx3Written=d._regs.tx3Read=32;break;
+        case 1:d._regs.tx3Written=d._regs.tx3Read=0xffffffffu;break;
+        case 2:d._regs.tx3Read=32;break;
+        case 3:ring.isAllocated=false;break;
+        case 4:tx.isAllocated=false;break;
+        case 5:ring.size=255;break;
+        case 6:tx.size=31;break;
+        case 7:d.structureOK=false;break;
+        case 8:d._regs.snapshotOK=false;break;
+        case 9:ring.syncInOK=false;break;
+        }
+        unsigned submissions=0;d._regs.tx3Consume=[&](){++submissions;};
+        const auto originalRing=ring.data,originalTx=tx.data;
+        const auto written=d._regs.tx3Written;const auto sequence=d._connection.wmiSequence;
+        const auto credits=d._wmi.credits.outstanding;
+        const char *error=d.serviceWMIScan(1050);
+        assert(error && !strcmp(error,mode==9?"scan-stop-ce3-sync":"scan-stop-ce3-state"));
+        assert(!d._wmiScan.stopSubmitted && !d._wmiScan.txOwned);
+        assert(ring.data==originalRing && tx.data==originalTx && d._regs.tx3Written==written);
+        assert(!submissions && d._connection.wmiSequence==sequence && d._wmi.credits.outstanding==credits);
+        ring.isAllocated=true;tx.isAllocated=true;ring.size=256;tx.size=4096;
+        ring.syncInOK=true;d.structureOK=true;d._regs.snapshotOK=true;
+        d.releaseWMIRuntime();
+    }
+    // A valid busy ring remains a bounded wait, and slot 31 wraps to 0 safely.
+    ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+    d._wmiScan.cancelRequested=true;d._regs.tx3Written=31;d._regs.tx3Read=30;
+    assert(!d.serviceWMIScan(1050) && !d._wmiScan.stopSubmitted);
+    d._regs.tx3Read=31;
+    unsigned submissions=0;d._regs.tx3Consume=[&](){++submissions;};
+    assert(!d.serviceWMIScan(1060) && d._wmiScan.stopSubmitted);
+    assert(d._wmiScan.stopSlot==31 && d._wmiScan.stopNext==0 && d._regs.tx3Written==0 && submissions==1);
+    d.releaseWMIRuntime();
+}
+
+static void stopOwnershipOrderTests(){
+    const auto credit=std::vector<UInt8>{0,2,8,0,8,0,0,0,1,4,0,0,2,1,0,0};
+    // CE3 may consume STOP_SCAN before HTC returns its credit.
+    {
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        d._wmiScan.cancelRequested=true;
+        d._regs.tx3Consume=[](){}; // consume CE3, deliberately delay credit
+        d.tick(1050);
+        assert(d._wmiScan.stopSubmitted && d._wmiScan.stopConsumed);
+        assert(!d._wmiScan.stopCreditReturned && d._wmiScan.txOwned);
+        assert(d._wmiScan.creditReturned); // START_SCAN credit is immutable.
+        d.deliver(2,scanPacket(2,1));d.tick(1060);
+        assert(d._wmiScan.terminal && !d._wmiScan.completed && d._wmiScan.txOwned);
+        d.deliver(1,credit);d.tick(1070);
+        assert(d._wmiScan.stopCreditReturned && !d._wmiScan.txOwned);
+        assert(d._wmiScan.completed && d._wmiLive.active && !d._wmiScan.failed);
+        d.releaseWMIRuntime();
+    }
+    // HTC credit may return before CE3 consumes STOP_SCAN.
+    {
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        d._wmiScan.cancelRequested=true;d._regs.tx3Timeout=true;
+        d.tick(1050);
+        assert(d._wmiScan.stopSubmitted && !d._wmiScan.stopConsumed && d._wmiScan.txOwned);
+        d.deliver(1,credit);d.tick(1060);
+        assert(d._wmiScan.stopCreditReturned && !d._wmiScan.stopConsumed && d._wmiScan.txOwned);
+        assert(d._wmiScan.creditReturned); // STOP_SCAN credit is tracked separately.
+        d.deliver(2,scanPacket(2,1));d.tick(1070);
+        assert(d._wmiScan.terminal && !d._wmiScan.completed);
+        d._regs.tx3Timeout=false;d._regs.tx3Read=d._wmiScan.stopNext;
+        d.tick(1080);
+        assert(d._wmiScan.stopConsumed && d._wmiScan.stopCreditReturned && !d._wmiScan.txOwned);
+        assert(d._wmiScan.completed && d._wmiLive.active);
+        d.releaseWMIRuntime();
+    }
+    // After STOP is fully consumed and credited, CE3/credits may be reused
+    // before the matching scan terminal event arrives. The old scan must not
+    // revalidate the shared ring or treat a later WMI credit as its own.
+    {
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        d._wmiScan.cancelRequested=true;
+        d._regs.tx3Consume=[&](){d.deliver(1,credit);};d.tick(1050);d.tick(1060);
+        assert(d._wmiScan.stopConsumed && d._wmiScan.stopCreditReturned && !d._wmiScan.txOwned && !d._wmiScan.completed);
+        assert(d._wmi.credits.reserve(32)); // A later WMI command now owns a credit.
+        const UInt32 later=Ath10k::ceRingNext(d._wmiScan.stopNext,Ath10k::kCEHostConfig[3].srcEntries);
+        d._regs.tx3Written=d._regs.tx3Read=later;
+        d.tick(1070);
+        assert(d._wmiLive.active && !d._wmiScan.completed && !d._wmiScan.txOwned);
+        assert(d._wmiScan.stopCreditReturned);
+        d.deliver(2,scanPacket(2,1));d.tick(1080);
+        assert(d._wmiScan.completed && d._wmiLive.active && !d._wmiScan.txOwned);
+        d.deliver(1,credit);d.tick(1090);
+        assert(d._wmi.credits.outstanding==0);d.releaseWMIRuntime();
+    }
+}
+
+static void releasedStopOwnershipTests(){
+    const auto credit=std::vector<UInt8>{0,2,8,0,8,0,0,0,1,4,0,0,2,1,0,0};
+    ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+    d._wmiScan.cancelRequested=true;d._regs.tx3Consume=[&](){d.deliver(1,credit);};
+    d.tick(1050);d.tick(1060);
+    assert(d._wmiScan.stopConsumed && d._wmiScan.stopCreditReturned && !d._wmiScan.txOwned);
+    assert(!d._wmiScan.completed);
+    // Another serial WMI operation can use CE3 after STOP transport completes.
+    d._regs.tx3Read=d._regs.tx3Written=Ath10k::ceRingNext(d._wmiScan.stopNext,32);
+    assert(d._wmi.credits.reserve(32));
+    assert(!d.serviceWMIScan(1070));
+    assert(d._wmiScan.stopCreditReturned && !d._wmiScan.txOwned);
+    d.deliver(2,scanPacket(2,1));d.tick(1080);
+    assert(d._wmiScan.completed && d._wmiLive.active && !d._wmiScan.txOwned);
+    d.releaseWMIRuntime();
+}
+static void noLegalChannelsTest(){
+    ScanDriver d;d.tick(1000);d.tick(1010);d.tick(1020);
+    d._regulatory.ceilingHalfDbm=0;d.tick(1030);
+    assert(d._wmiScan.completed && d._wmiScan.failed && !d._wmiScan.submitted);
+    assert(!d._wmiScan.txOwned && d._wmi.credits.outstanding==0 && d.scans==0);
+    assert(d._wmiLive.active && d.resets==0);
+    assert(!strcmp(d._wmiScan.status,"scan-no-legal-channels"));d.releaseWMIRuntime();
+}
+static void cancellationTimeoutTests(){
+    const auto credit=std::vector<UInt8>{0,2,8,0,8,0,0,0,1,4,0,0,2,1,0,0};
+    // Busy CE3 ring and an outstanding connection WMI command must not bypass
+    // the cancellation deadline with an unbounded early return.
+    {
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        d._wmiScan.cancelRequested=true;d._regs.tx3Written=d._wmiScan.txNext;
+        d._regs.tx3Read=d._wmiScan.txSlot;
+        d.tick(1050);assert(d._wmiLive.active && !d._wmiScan.stopSubmitted);
+        d.tick(6049);assert(d._wmiLive.active && d.resets==0);
+        d.tick(6050);assert(!d._wmiLive.active && d.resets==1);
+        assert(!strcmp(d._wmiScan.status,"scan-stop-ring-busy-timeout"));d.releaseWMIRuntime();
+    }
+    {
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        d._wmiScan.cancelRequested=true;d._connection.wmiOwned=true;
+        d.tick(1050);assert(d._wmiLive.active && !d._wmiScan.stopSubmitted);
+        d.tick(6050);assert(!d._wmiLive.active && d.resets==1);
+        assert(!strcmp(d._wmiScan.status,"scan-stop-wmi-busy-timeout"));d.releaseWMIRuntime();
+    }
+    {
+        // A ring becoming free exactly at the deadline is too late to submit
+        // STOP and then wait for its independent CE/credit completion.
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        d._wmiScan.cancelRequested=true;d._regs.tx3Written=d._wmiScan.txNext;
+        d._regs.tx3Read=d._wmiScan.txSlot;d.tick(1050);
+        d.tick(6049);assert(d._wmiLive.active && !d._wmiScan.stopSubmitted);
+        d._regs.tx3Read=d._regs.tx3Written;d.tick(6050);
+        assert(!d._wmiLive.active && d.resets==1 && !d._wmiScan.stopSubmitted);
+        assert(!strcmp(d._wmiScan.status,"scan-stop-submit-timeout"));d.releaseWMIRuntime();
+    }
+    // Once STOP is posted, an unconsumed CE descriptor or missing credit is
+    // fatal only after the bounded cancellation window expires.
+    {
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        d._wmiScan.cancelRequested=true;d._regs.tx3Timeout=true;d.tick(1050);
+        assert(d._wmiScan.stopSubmitted && !d._wmiScan.stopConsumed);
+        d.tick(6049);assert(d._wmiLive.active && d.resets==0);
+        d.tick(6050);assert(!d._wmiLive.active && d.resets==1);
+        assert(!strcmp(d._wmiScan.status,"scan-stop-tx-timeout"));d.releaseWMIRuntime();
+    }
+    {
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        d._wmiScan.cancelRequested=true;d._regs.tx3Consume=[](){};d.tick(1050);
+        assert(d._wmiScan.stopConsumed && !d._wmiScan.stopCreditReturned);
+        d.tick(6050);assert(!d._wmiLive.active && d.resets==1);
+        assert(!strcmp(d._wmiScan.status,"scan-stop-credit-timeout"));d.releaseWMIRuntime();
+    }
+    {
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        d._wmiScan.cancelRequested=true;d._regs.tx3Consume=[](){};d.tick(1050);
+        assert(d._wmiScan.stopConsumed);
+        d._regs.tx3Read=d._wmiScan.stopSlot; // A consumed CE index must not regress.
+        d.tick(1060);assert(!d._wmiLive.active && d.resets==1);
+        assert(!strcmp(d._wmiScan.status,"scan-stop-index"));d.releaseWMIRuntime();
+    }
+    {
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        d._wmiScan.cancelRequested=true;
+        d._regs.tx3Consume=[&](){d.deliver(1,credit);};d.tick(1050);
+        d.tick(1060); // The worker drains the credit on the next poll.
+        assert(d._wmiScan.stopConsumed && d._wmiScan.stopCreditReturned && !d._wmiScan.txOwned);
+        d.tick(6049);assert(d._wmiLive.active && d.resets==0);
+        d.tick(6050);assert(!d._wmiLive.active && d.resets==1);
+        assert(!strcmp(d._wmiScan.status,"scan-stop-event-timeout"));d.releaseWMIRuntime();
+    }
+}
+
+static void recoverableScanFailureTests(){
+    for(unsigned type:{2u,16u,32u,64u}){
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(type,4));d.tick(1040);
+        assert(d._wmiScan.failed && d._wmiScan.terminal && d._wmiScan.completed);
+        assert(!d._wmiScan.txOwned && d._wmi.credits.outstanding==0);
+        assert(d._wmiLive.active && d.resets==0);
+        assert(!strcmp(d._wmiScan.status,"scan-firmware-failed"));
+        // A failed scan remains visible to the app but does not tear down WMI.
+        d.releaseWMIRuntime();
+    }
+}
+
+static void cancelBeforeSubmitTests(){
+    ScanDriver d;d.tick(1000);d.tick(1010);d.tick(1020);
+    assert(!d._wmiScan.attempted);
+    d._wmiScan.cancelRequested=true;d.tick(1030);
+    assert(d._wmiScan.attempted && d._wmiScan.completed && !d._wmiScan.submitted);
+    assert(!d._wmiScan.txOwned && d._wmi.credits.outstanding==0 && d.scans==0);
+    assert(d._wmiLive.active && d.resets==0);d.releaseWMIRuntime();
+}
 int main() {
+    cancelRingValidation();
+    stopOwnershipOrderTests();
+    releasedStopOwnershipTests();
+    noLegalChannelsTest();
+    cancellationTimeoutTests();
+    recoverableScanFailureTests();
+    cancelBeforeSubmitTests();
     reusableScanTests();
     {
         // The first boot scan is fast: 22 connectable (non-DFS) channels at 200 ms.
@@ -109,10 +327,6 @@ int main() {
         t.tick(36029);assert(t._wmiLive.active);t.tick(36030);
         const char *errors[]={"scan-tx-timeout","scan-credit-timeout","scan-start-timeout","scan-completion-timeout"};
         assert(!t._wmiLive.active && !strcmp(t._wmiScan.status,errors[mode]) && t.resets==1);t.releaseWMIRuntime();
-    }
-    for(unsigned type:{2u,16u,32u,64u}){
-        ScanDriver f;f.launch();f.deliver(2,scanPacket(type,4));f.tick(1040);
-        assert(f._wmiScan.failed && !f._wmiScan.completed && !f._wmiLive.active && f.resets==1);f.releaseWMIRuntime();
     }
     ScanDriver failed;failed.tick(1000);failed.tick(1010);failed.tick(1020);
     failed._regs.tx3Fail=true;failed.resetOK=false;failed.tick(1030);
@@ -162,8 +376,9 @@ int main() {
         ScanDriver rejected;rejected.launch();rejected.deliver(2,captured);rejected.tick(1040);
         auto end=extendedEnd;Ath10k::htcWriteLE32(end.data()+20,reason);
         rejected.deliver(2,end);rejected.tick(1050);
-        assert(rejected._wmiScan.failed && rejected._wmiScan.terminal && !rejected._wmiScan.completed);
-        assert(rejected._wmiScan.reason==reason && !rejected._wmiLive.active && rejected.resets==1);
+        assert(rejected._wmiScan.failed && rejected._wmiScan.terminal && rejected._wmiScan.completed);
+        assert(rejected._wmiScan.reason==reason && rejected._wmiLive.active && rejected.resets==0);
+        assert(!strcmp(rejected._wmiScan.status,"scan-firmware-failed"));
         rejected.releaseWMIRuntime();
     }
     // Both known layouts accept opaque nonterminal reason values.

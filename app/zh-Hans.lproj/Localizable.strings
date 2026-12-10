@@ -222,3 +222,13 @@
 "ap-power-constraint-forbids-tx" = "接入点功率限制禁止发送。";
 
 "Wake scan failed. Scan again to retry." = "唤醒后的扫描失败，请再次扫描重试。";
+
+// Review fixes: DFS capability and Keychain deletion results.
+"The driver has not enabled DFS association. Choose a non-DFS channel." = "驱动未启用 DFS 关联功能。请选择非 DFS 信道。";
+"Could not forget network" = "无法忘记网络";
+"Keychain could not delete the saved password (error %d). The saved network was retained. Please try again." = "钥匙串无法删除已保存的密码（错误 %d）。已保留该网络，请重试。";
+"Some Keychain passwords could not be deleted. Their saved networks were retained. To retry, forget each network or turn automatic reconnect on and off again." = "部分钥匙串密码无法删除，已保留对应网络。请逐个忘记网络，或重新开启并关闭自动重连后重试。";
+
+"Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password." = "请手动选择并连接以确认已保存网络的安全类型。自动重连要求安全类型一致且密码可用。";
+
+"Security confirmation needed" = "需要确认安全类型";

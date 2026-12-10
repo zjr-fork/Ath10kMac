@@ -183,7 +183,7 @@ struct ConnectionState {
     LinkStage stage=LinkStage::Disabled;
     bool secure=false,portAuthorized=false,securityAck=false,authorizeRequested=false;
     bool cancelRequested=false,rekeySkipGroup=false,vdevStarted=false,vdevUp=false,eapolPause=false;
-    UInt8 rekeyKind=0;UInt32 securityGeneration=0,beaconSerial=0;
+    UInt8 rekeyKind=0;UInt32 securityGeneration=0,rxKeyEpoch=0,beaconSerial=0;
     int32_t signalDbm=INT32_MIN;
     UInt8 installedPair[16]{},installedGroups[4][32]{};bool pairInstalled=false,groupInstalled[4]{};
     UInt32 securityPhase=0; // 0 EAPOL, 1 PTK, 2 GTK, 3 authorize, 4 barrier, 5 ready
@@ -205,7 +205,7 @@ struct ConnectionState {
     RegulatoryPolicy regulatory{};
     WMIBSS ap{};
     UInt8 local[6]{},ssid[32]{},bssid[6]{},ssidLength=0;
-    UInt8 wmiSequence=10,httSequence=3,txPowerHalfDbm=20;
+    UInt8 wmiSequence=10,httSequence=3,configuredPowerHalfDbm=20,txPowerHalfDbm=20;
     UInt32 operatingChannel=0;
     UInt32 peerIDs[64]{};UInt32 peerCount=0;
     // A key-disable response can follow PEER_UNMAP on CE1. Keep the identities
@@ -260,7 +260,7 @@ inline void wipeConnectionSecrets(ConnectionState &s){
     AthSecurity::wipe(s.eapolFrames,sizeof(s.eapolFrames));AthSecurity::wipe(s.eapolLength,sizeof(s.eapolLength));
     AthSecurity::wipe(s.groupRSC,sizeof(s.groupRSC));
     s.pairInstalled=false;for(auto &installed:s.groupInstalled)installed=false;
-    s.eapolRead=s.eapolWrite=s.eapolCount=0;s.rekeyKind=0;s.securityPhase=0;++s.securityGeneration;
+    s.eapolRead=s.eapolWrite=s.eapolCount=0;s.rekeyKind=0;s.securityPhase=0;++s.securityGeneration;++s.rxKeyEpoch;
 }
 inline int dataTxSlotForID(const ConnectionState &s,UInt16 id){
     for(UInt32 i=0;i<kDataTxSlots;++i)if(s.dataTX[i].owned && s.dataTX[i].id==id)return static_cast<int>(i);
@@ -284,7 +284,7 @@ inline void resetDisconnected(ConnectionState &s) {
     const bool requestedPS=s.radio.requestedPS;const UInt32 beaconMisses=s.beaconMisses,beaconTimeout=s.beaconTimeoutMs;
     const RegulatoryPolicy regulatory=s.regulatory;
     const UInt32 csaCompleted=s.csa.completed,csaRejected=s.csa.rejected;
-    const UInt8 wmi=s.wmiSequence,htt=s.httSequence,power=s.txPowerHalfDbm;
+    const UInt8 wmi=s.wmiSequence,htt=s.httSequence,power=s.configuredPowerHalfDbm;
     const UInt16 tx=s.txId,seq=s.sequence;
     const UInt64 txb=s.txBytes,rxb=s.rxBytes;
     const UInt32 count=s.disconnectCount+1,txp=s.txPackets,txe=s.txErrors,rxp=s.rxPackets,rxd=s.rxDropped;
@@ -300,7 +300,7 @@ inline void resetDisconnected(ConnectionState &s) {
     s.regulatory=regulatory;s.csa.completed=csaCompleted;s.csa.rejected=csaRejected;
     s.multicast=multicast;
     s.radio.requestedPS=requestedPS;s.beaconMisses=beaconMisses;s.beaconTimeoutMs=beaconTimeout;
-    s.wmiSequence=wmi;s.httSequence=htt;s.txId=tx;s.sequence=seq;s.txPowerHalfDbm=power;
+    s.wmiSequence=wmi;s.httSequence=htt;s.txId=tx;s.sequence=seq;s.configuredPowerHalfDbm=power;s.txPowerHalfDbm=power;
     s.txBytes=txb;s.rxBytes=rxb;
     s.disconnectCount=count;s.txPackets=txp;s.txErrors=txe;s.rxPackets=rxp;s.rxDropped=rxd;
     s.firmwareHT=fwHT;s.firmwareVHT=fwVHT;s.rfChains=chains;
@@ -359,7 +359,7 @@ inline bool vhtPrimary80(UInt32 primary,UInt8 width,UInt8 first,UInt8 second,UIn
     }
     center=static_cast<UInt8>(c);return true;
 }
-inline void negotiateHighThroughput(ConnectionState &s){
+template<class State> inline void negotiateHighThroughput(State &s){
     s.htEnabled=s.vhtEnabled=false;s.htRateCount=0;s.vhtMap=0xffff;
     s.vhtRxMap=s.vhtTxMap=0xffff;s.nss=1;s.width=20;s.centerChannel=static_cast<UInt8>(s.operatingChannel);
     s.localHT=s.peerHT=0;s.localVHT=s.peerVHT=0;s.shortGI=false;
@@ -463,7 +463,7 @@ inline UInt8 peerBandwidth(const ConnectionState &s){
     if(s.peerOperatingWidth && s.peerOperatingWidth<width)width=s.peerOperatingWidth;
     return s.htEnabled?width:20;
 }
-inline void rememberNegotiatedRates(ConnectionState &s){
+template<class State> inline void rememberNegotiatedRates(State &s){
     s.negotiatedNSS=s.nss;s.negotiatedWidth=20;s.negotiatedHTMask=0;
     if(s.htEnabled && (s.localHT&htcReadLE16(s.ap.ht)&2))
         s.negotiatedWidth=s.vhtEnabled && ATH10K_MAX_WIDTH>=80?80:40;
@@ -492,7 +492,7 @@ inline void applyPeerRates(ConnectionState &s,UInt8 nss,UInt8 width){
     s.vhtRxMap=r.rx;s.vhtTxMap=r.tx;s.vhtMap=intersectVHTMap(r.rx,r.tx);
 }
 inline void connTLV(UInt8 *,UInt16,UInt16);
-inline UInt8 stationPowerLimitFor(const ConnectionState &s,UInt32 primary,UInt32 center,UInt8 width,
+template<class State> inline UInt8 stationPowerLimitFor(const State &s,UInt32 primary,UInt32 center,UInt8 width,
                                  const UInt8 *country=nullptr,UInt32 countryLength=0){
     auto p=s.regulatory;p.ceilingHalfDbm=255;
     const UInt8 maximum=regulatoryPower(p,primary,center,width);
@@ -507,7 +507,7 @@ inline UInt8 stationPowerLimitFor(const ConnectionState &s,UInt32 primary,UInt32
     if(constrained>maximum)constrained=maximum;
     return constrained<s.regulatory.ceilingHalfDbm?constrained:s.regulatory.ceilingHalfDbm;
 }
-inline UInt8 stationPowerLimit(const ConnectionState &s){
+template<class State> inline UInt8 stationPowerLimit(const State &s){
     return stationPowerLimitFor(s,s.operatingChannel,s.centerChannel,s.width);
 }
 inline UInt8 stationOperationalPowerLimit(const ConnectionState &s){
@@ -556,7 +556,97 @@ inline UInt32 buildRadioMaintenance(UInt8 *f,UInt32 capacity,UInt8 endpoint,cons
     }else {n=20;cmd=0x1d001;connTLV(f+12,149,4);htcWriteLE32(f+16,radioCookie(s));}
     f[0]=endpoint;f[1]=1;f[5]=s.wmiSequence;htcWriteLE16(f+2,static_cast<UInt16>(n-8));htcWriteLE32(f+8,cmd);return n;
 }
-inline const char *selectOpenBSS(ConnectionState &s,const WMIBSSCache &cache) {
+// Transactional BSS selection: only association metadata, never DMA, keys or queues.
+struct BSSSelection {
+    decltype(ConnectionState::regulatory) regulatory{};
+    decltype(ConnectionState::firmwareHT) firmwareHT{};
+    decltype(ConnectionState::firmwareVHT) firmwareVHT{};
+    decltype(ConnectionState::rfChains) rfChains{};
+    decltype(ConnectionState::hiddenSSID) hiddenSSID{};
+    decltype(ConnectionState::secure) secure{};
+    decltype(ConnectionState::ssidLength) ssidLength{};
+    decltype(ConnectionState::configuredPowerHalfDbm) configuredPowerHalfDbm{};
+    decltype(ConnectionState::operatingChannel) operatingChannel{};
+    decltype(ConnectionState::ap) ap{};
+    decltype(ConnectionState::groupCipher) groupCipher{};
+    decltype(ConnectionState::htEnabled) htEnabled{};
+    decltype(ConnectionState::vhtEnabled) vhtEnabled{};
+    decltype(ConnectionState::htRateCount) htRateCount{};
+    decltype(ConnectionState::vhtMap) vhtMap{};
+    decltype(ConnectionState::vhtRxMap) vhtRxMap{};
+    decltype(ConnectionState::vhtTxMap) vhtTxMap{};
+    decltype(ConnectionState::nss) nss{};
+    decltype(ConnectionState::width) width{};
+    decltype(ConnectionState::centerChannel) centerChannel{};
+    decltype(ConnectionState::localHT) localHT{};
+    decltype(ConnectionState::peerHT) peerHT{};
+    decltype(ConnectionState::localVHT) localVHT{};
+    decltype(ConnectionState::peerVHT) peerVHT{};
+    decltype(ConnectionState::shortGI) shortGI{};
+    decltype(ConnectionState::phyReason) phyReason{};
+    decltype(ConnectionState::negotiatedNSS) negotiatedNSS{};
+    decltype(ConnectionState::negotiatedWidth) negotiatedWidth{};
+    decltype(ConnectionState::negotiatedHTMask) negotiatedHTMask{};
+    decltype(ConnectionState::negotiatedVHTRx) negotiatedVHTRx{};
+    decltype(ConnectionState::negotiatedVHTTx) negotiatedVHTTx{};
+    decltype(ConnectionState::ratesRemembered) ratesRemembered{};
+    decltype(ConnectionState::powerConstraintDb) powerConstraintDb{};
+    decltype(ConnectionState::txPowerHalfDbm) txPowerHalfDbm{};
+    UInt8 ssid[32]{},bssid[6]{},htRates[16]{};
+};
+static_assert(sizeof(BSSSelection)<=1024,"BSS selection stack budget");
+inline void initBSSSelection(BSSSelection &c,const ConnectionState &s){
+    c.regulatory=s.regulatory;
+    c.firmwareHT=s.firmwareHT;
+    c.firmwareVHT=s.firmwareVHT;
+    c.rfChains=s.rfChains;
+    c.hiddenSSID=s.hiddenSSID;
+    c.secure=s.secure;
+    c.ssidLength=s.ssidLength;
+    c.configuredPowerHalfDbm=s.configuredPowerHalfDbm;
+    for(unsigned i=0;i<32;++i)c.ssid[i]=s.ssid[i];
+    for(unsigned i=0;i<6;++i)c.bssid[i]=s.bssid[i];
+}
+inline void commitBSSSelection(ConnectionState &s,const BSSSelection &c){
+    s.regulatory=c.regulatory;
+    s.firmwareHT=c.firmwareHT;
+    s.firmwareVHT=c.firmwareVHT;
+    s.rfChains=c.rfChains;
+    s.hiddenSSID=c.hiddenSSID;
+    s.secure=c.secure;
+    s.ssidLength=c.ssidLength;
+    s.configuredPowerHalfDbm=c.configuredPowerHalfDbm;
+    s.operatingChannel=c.operatingChannel;
+    s.ap=c.ap;
+    s.groupCipher=c.groupCipher;
+    s.htEnabled=c.htEnabled;
+    s.vhtEnabled=c.vhtEnabled;
+    s.htRateCount=c.htRateCount;
+    s.vhtMap=c.vhtMap;
+    s.vhtRxMap=c.vhtRxMap;
+    s.vhtTxMap=c.vhtTxMap;
+    s.nss=c.nss;
+    s.width=c.width;
+    s.centerChannel=c.centerChannel;
+    s.localHT=c.localHT;
+    s.peerHT=c.peerHT;
+    s.localVHT=c.localVHT;
+    s.peerVHT=c.peerVHT;
+    s.shortGI=c.shortGI;
+    s.phyReason=c.phyReason;
+    s.negotiatedNSS=c.negotiatedNSS;
+    s.negotiatedWidth=c.negotiatedWidth;
+    s.negotiatedHTMask=c.negotiatedHTMask;
+    s.negotiatedVHTRx=c.negotiatedVHTRx;
+    s.negotiatedVHTTx=c.negotiatedVHTTx;
+    s.ratesRemembered=c.ratesRemembered;
+    s.powerConstraintDb=c.powerConstraintDb;
+    s.txPowerHalfDbm=c.txPowerHalfDbm;
+    for(unsigned i=0;i<32;++i)s.ssid[i]=c.ssid[i];
+    for(unsigned i=0;i<6;++i)s.bssid[i]=c.bssid[i];
+    for(unsigned i=0;i<16;++i)s.htRates[i]=c.htRates[i];
+}
+inline const char *validateBSSSelection(BSSSelection &s,const WMIBSSCache &cache) {
     for(UInt32 i=0;i<cache.count;++i){
         const auto &ap=cache.entries[i];
         if(!sameMAC(ap.bssid,s.bssid) || (!(s.hiddenSSID && ap.hidden) && ap.ssidLength!=s.ssidLength))continue;
@@ -589,11 +679,17 @@ inline const char *selectOpenBSS(ConnectionState &s,const WMIBSSCache &cache) {
         s.powerConstraintDb=ap.powerConstraintDb;
         const UInt8 limit=stationPowerLimit(s);
         if(!limit)return "invalid-channel-definition";
-        if(!s.txPowerHalfDbm)return "invalid-tx-power";
-        if(s.txPowerHalfDbm>limit)s.txPowerHalfDbm=limit;
+        if(!s.configuredPowerHalfDbm)return "invalid-tx-power";
+        s.txPowerHalfDbm=s.configuredPowerHalfDbm<limit?s.configuredPowerHalfDbm:limit;
         return nullptr;
     }
     return "configured-bss-not-found";
+}
+inline const char *selectOpenBSS(ConnectionState &s,const WMIBSSCache &cache){
+    BSSSelection candidate{};initBSSSelection(candidate,s);
+    const char *error=validateBSSSelection(candidate,cache);
+    if(!error)commitBSSSelection(s,candidate);
+    return error;
 }
 inline void connTLV(UInt8 *p,UInt16 tag,UInt16 bytes){htcWriteLE16(p,bytes);htcWriteLE16(p+2,tag);}
 inline void writeWMMCommand(UInt8 *f,const UInt8 *parameters){

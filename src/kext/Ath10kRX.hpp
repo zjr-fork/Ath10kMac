@@ -22,7 +22,7 @@ struct RXBatch {
     UInt8 descriptor[300]{},data[kRXBatchBytes]{};
     UInt16 offsets[kRXSubframes]{},lengths[kRXSubframes]{},peer=0,sequence=0;
     UInt8 nativeHeader[24]{};bool nativeHeaderValid=false;
-    UInt32 count=0,used=0;UInt8 tid=16;bool failed=false,fragment=false;
+    UInt32 count=0,used=0,rxKeyEpoch=0;UInt8 tid=16;bool failed=false,fragment=false;
     void reset(){count=used=0;failed=fragment=false;nativeHeaderValid=false;tid=16;}
 };
 // 802.11 fragmentation is separate from DMA buffer chaining. A station only
@@ -33,7 +33,7 @@ struct RXDefrag {
         UInt8 bytes[2048]{},identity[24]{};UInt32 used=0;
         UInt16 sequence=0,peer=0;UInt8 next=0,key=0,header=24,mode=0;UInt64 pn=0,since=0;
         UInt16 offset[16]{},length[16]{},moreMask=0,qosControl=0;UInt64 fragmentPN[16]{};
-        UInt32 securityGeneration=0;UInt8 htControl[16][4]{};
+        UInt32 securityGeneration=0,rxKeyEpoch=0;UInt8 htControl[16][4]{};
         bool active=false,encrypted=false;
     } entries[17]{};
     UInt32 completed=0,waiting=0,rejected=0,timeouts=0,duplicates=0;
@@ -79,7 +79,7 @@ struct RXDefrag {
         const UInt16 qosControl=qos?htcReadLE16(d+260):0;
         auto identityMatches=[&](){
             if(e.peer!=peer || e.key!=key || e.encrypted!=encrypted || e.header!=header || e.mode!=mode ||
-               e.securityGeneration!=s.securityGeneration || e.qosControl!=qosControl ||
+               e.securityGeneration!=s.securityGeneration || e.rxKeyEpoch!=s.rxKeyEpoch || e.qosControl!=qosControl ||
                ((fc^htcReadLE16(e.identity))&0xc3ff))return false;
             for(UInt32 i=4;i<22;++i)if(p[i]!=e.identity[i])return false;
             if(mode==1 && header==26 && (p[24]!=e.bytes[324] || p[25]!=e.bytes[325]))return false;
@@ -98,7 +98,7 @@ struct RXDefrag {
         if(!fragment){
             e.active=false;e.used=300+header;e.sequence=sc>>4;e.peer=peer;e.next=0;
             e.key=key;e.encrypted=encrypted;e.since=now;
-            e.securityGeneration=s.securityGeneration;e.qosControl=qosControl;e.moreMask=0;
+            e.securityGeneration=s.securityGeneration;e.rxKeyEpoch=s.rxKeyEpoch;e.qosControl=qosControl;e.moreMask=0;
             e.header=static_cast<UInt8>(header);e.mode=static_cast<UInt8>(mode);
             for(UInt32 i=0;i<300;++i)e.bytes[i]=d[i];
             for(UInt32 i=0;i<header;++i)e.bytes[300+i]=p[i];
@@ -155,7 +155,7 @@ inline bool appendRXBatch(ConnectionState &s,RXBatch &b,const UInt8 *d,UInt32 av
                            UInt8 status,UInt16 peer,UInt16 indicated=0,bool discardFlagSource=false){
     if(b.failed)return false;
     auto fail=[&](ConnectionState::RxDrop reason){b.failed=true;rxDrop(s,reason);return false;};
-    if(!d || available<300)return fail(ConnectionState::Length);
+    if(!d || available<301)return fail(ConnectionState::Length);
     // HTT RX_PADDR/RX_FRAG parsing maps FW_RX_DESC_INFO0_DISCARD to
     // status 8. It is an intentional firmware recycle, not a malformed RX
     // status; keep it visible without inflating the generic error counter.
@@ -167,7 +167,7 @@ inline bool appendRXBatch(ConnectionState &s,RXBatch &b,const UInt8 *d,UInt32 av
     if(!(attention&0x80000000u) || (attention&bad))return fail(ConnectionState::Integrity);
     if(!b.count){
         for(UInt32 i=0;i<300;++i)b.descriptor[i]=d[i];
-        b.peer=peer;
+        b.peer=peer;b.rxKeyEpoch=s.rxKeyEpoch;
         b.nativeHeaderValid=available>=324 && ((connLE32(d+32)>>8)&3)==1;
         for(UInt32 i=0;i<24;++i)b.nativeHeader[i]=b.nativeHeaderValid?d[300+i]:0;
         const UInt8 *h=d+236;b.sequence=static_cast<UInt16>(htcReadLE16(h+22)>>4);
@@ -181,6 +181,7 @@ inline bool appendRXBatch(ConnectionState &s,RXBatch &b,const UInt8 *d,UInt32 av
         }
     }else {
         if(peer!=b.peer)return fail(ConnectionState::Peer);
+        if(s.secure && b.rxKeyEpoch!=s.rxKeyEpoch)return fail(ConnectionState::Key);
         // A new FIRST is a different MPDU, not a continuation authorized by
         // this batch. serviceHTTRxOne collects exactly one MPDU through LAST.
         if(connLE32(d+56)&0x4000u)return fail(ConnectionState::Aggregate);

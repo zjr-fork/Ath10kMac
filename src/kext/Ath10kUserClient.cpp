@@ -225,16 +225,19 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
    if(self->_controlOwner || s.stage!=Ath10k::LinkStage::Disabled)return reject(kIOReturnExclusiveAccess,"connect-exclusive");
    if(!self->_wmiScan.completed || self->_wmiScan.failed || self->_wmiScan.cancelRequested || !self->_networkEnabled)return reject(kIOReturnNotReady,"connect-scan-not-ready");
    if(r.index>1 || r.length<9 || !r.data[0] || r.data[0]>32 || r.length!=8u+r.data[0] || r.data[1]>1 || (r.data[2]&1))return reject(kIOReturnBadArgument,"connect-argument");
-  s.regulatory=self->_regulatory;s.hiddenSSID=r.index==1;
-  s.secure=r.data[1];s.ssidLength=r.data[0];bcopy(r.data+2,s.bssid,6);bcopy(r.data+8,s.ssid,s.ssidLength);bcopy(self->_wmiInit.mac,s.local,6);
-  s.firmwareHT=self->_wmi.htCapability;s.firmwareVHT=self->_wmi.vhtCapability;
-  s.rfChains=static_cast<UInt8>(self->_wmiInit.requestedChainMask==1?1:2);
-  const char *error=Ath10k::selectOpenBSS(s,self->_wmiBSS);
-   if(error){
+  Ath10k::BSSSelection candidate{};Ath10k::initBSSSelection(candidate,s);
+  candidate.regulatory=self->_regulatory;candidate.hiddenSSID=r.index==1;
+  candidate.secure=r.data[1];candidate.ssidLength=r.data[0];bcopy(r.data+2,candidate.bssid,6);
+  bzero(candidate.ssid,sizeof(candidate.ssid));bcopy(r.data+8,candidate.ssid,candidate.ssidLength);
+  candidate.firmwareHT=self->_wmi.htCapability;candidate.firmwareVHT=self->_wmi.vhtCapability;
+  candidate.rfChains=static_cast<UInt8>(self->_wmiInit.requestedChainMask==1?1:2);
+  const char *error=Ath10k::validateBSSSelection(candidate,self->_wmiBSS);
+  if(error){
      ATH10K_LOG_ERROR("app","connect-rejected reason=%s bss-count=%u security=%u channel=%u",
-         error,self->_wmiBSS.count,s.secure,s.operatingChannel);
+         error,self->_wmiBSS.count,candidate.secure,candidate.operatingChannel);
      s.error=error;return kIOReturnUnsupported;
-   }
+  }
+  Ath10k::commitBSSSelection(s,candidate);bcopy(self->_wmiInit.mac,s.local,6);
   self->_controlOwner=static_cast<IOUserClient *>(who);s.error="none";s.stage=Ath10k::LinkStage::Scan;
   self->publishConnection();return kIOReturnSuccess;
  }
@@ -288,6 +291,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
   bcopy(r.data,s.temporalKey,16);bcopy(r.data+16,s.groupKey,32);s.groupIndex=r.data[49];bcopy(r.data+50,s.groupRSC,6);
   if(!self->_wmiScan.completed)self->_wmiScan.cancelRequested=true;
   s.rekeyKind=pair?2:1;s.rekeySkipGroup=pair && sameGroup;s.securityPhase=pair?1:2;
+  ++s.rxKeyEpoch; // invalidate RX batches/defragmentation captured before rekey
   s.portAuthorized=false;s.submitted=false;s.authorizeRequested=false;s.securityAck=false;
   uint64_t t=0,n=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&n);s.sinceMs=n/1000000u;
   return kIOReturnSuccess;

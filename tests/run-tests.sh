@@ -33,6 +33,15 @@ fi
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/framing"
 echo 'BMI framing tests passed (ASan/UBSan).'
 python3 tests/extract-production.py "$test_tmp_dir/driver_methods.inc"
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    tests/test_app_wire.cpp -o "$test_tmp_dir/app-wire"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/app-wire"
+if [ "$(uname -s)" = Darwin ]; then
+    xcrun clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror \
+        tests/test_app_ssid.mm -framework Foundation -framework Security -o "$test_tmp_dir/app-ssid"
+    "$test_tmp_dir/app-ssid"
+fi
+
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$test_tmp_dir" -Isrc/kext tests/test_wake.cpp -o "$test_tmp_dir/wake"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/wake"

@@ -165,4 +165,15 @@ static void fragmentIndication(){
     f[8]=0x10;f[16]=0;f[2]=8;assert(!parseHTTSetup(f,16,1,credits,rx) && rx.pendingMPDUs==before && rx.pnIndications==1);
     f[8]=0x11;assert(parseHTTSetup(f,16,1,credits,rx));
 }
-int main(){firmwareDiscard();aggregate();reorder();fragments();negotiation();fragmentIndication();}
+static void descriptorBoundary(){
+    auto s=connected();UInt8 d[2048];ethernet(d,s);
+    // Exact-size heap allocations make the descriptor-only OOB visible to ASan.
+    for(UInt32 length:{299u,300u,301u,313u,314u,317u,318u}){
+        std::vector<UInt8> input(d,d+length);RXBatch b;
+        assert(!appendRXBatch(s,b,input.data(),length,1,99) && b.failed);
+        if(length<=300)assert(s.rxLastReason==ConnectionState::Length);
+        b.reset();
+        assert(appendRXBatch(s,b,input.data(),length,1,7)==(length==318));
+    }
+}
+int main(){descriptorBoundary();firmwareDiscard();aggregate();reorder();fragments();negotiation();fragmentIndication();}

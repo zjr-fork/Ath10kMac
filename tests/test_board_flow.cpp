@@ -75,6 +75,12 @@ struct Buffer {
         return true;
     }
 };
+// CE rings expose bytes(), not the DMA payload length() interface.
+// Keep the mock API distinct so production code using length() on a ring fails to compile.
+struct RingBuffer : Buffer {
+    UInt64 bytes() const { return size; }
+    UInt64 length() const = delete;
+};
 struct Registers {
     template<class... T> void setAccessHook(T...){}
     UInt32 written = 0, read = 0;
@@ -434,7 +440,8 @@ public:
         };
     }
     Registers _regs;
-    Buffer _bmiRequestBuffer, _bmiResponseBuffer, _ceSrcRings[5], _ceDstRings[3], _htcReadyBuffer;
+    Buffer _bmiRequestBuffer, _bmiResponseBuffer, _htcReadyBuffer;
+    RingBuffer _ceSrcRings[5], _ceDstRings[3];
     Ath10k::BootState _boot{};
     bool _bmiQuiesceAttempted = false, _bmiQuiesceSucceeded = false;
     std::map<UInt32, UInt8> memory;

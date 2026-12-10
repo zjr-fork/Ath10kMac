@@ -135,7 +135,7 @@ bool Ath10kPCIDevice::prepareNetwork()
                 ATH10K_LOG_ERROR("net","invalid-bssid broadcast-or-zero");
                 _connection.error="invalid-bssid";_connection.stage=Ath10k::LinkStage::Failed;
             }else{
-                _connection.txPowerHalfDbm=static_cast<UInt8>(power->unsigned32BitValue());
+                _connection.configuredPowerHalfDbm=_connection.txPowerHalfDbm=static_cast<UInt8>(power->unsigned32BitValue());
                 _connection.stage=Ath10k::LinkStage::Scan;
             }
         }
@@ -173,6 +173,7 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kLinkTXRateKbps",_connection.fwStats.txKbps,32);
     setProperty("Ath10kLinkRXRateKbps",_connection.fwStats.rxKbps,32);
     setProperty("Ath10kConnectionPowerHalfDbm",_connection.txPowerHalfDbm,32);
+    setProperty("Ath10kConnectionConfiguredPowerHalfDbm",_connection.configuredPowerHalfDbm,32);
     setProperty("Ath10kConnectionChannelPowerLimitHalfDbm",Ath10k::stationPowerLimit(_connection),32);
     setProperty("Ath10kStationPowerSaveRequested",_connection.radio.requestedPS);
     setProperty("Ath10kStationPowerSaveApplied",_connection.radio.appliedPS);
@@ -509,6 +510,7 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
     auto &s=_connection;
     if(b.failed || !b.count || !_networkEnabled || !_networkInterface || s.stage!=Ath10k::LinkStage::Connected ||
        s.disconnect!=Ath10k::DisconnectStage::None)return;
+    if(s.secure && b.rxKeyEpoch!=s.rxKeyEpoch){Ath10k::rxDrop(s,Ath10k::ConnectionState::Key);return;}
     UInt32 eapols=0;
     if(s.secure)for(UInt32 i=0;i<b.count;++i){const UInt8 *frame=b.data+b.offsets[i];
         if(frame[12]==0x88 && frame[13]==0x8e){++eapols;
@@ -516,6 +518,7 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
                 ATH10K_LOG_WARN_RL("rx",32,"eapol-invalid length=%u batch=%u eapols=%u stage=%u",
                     b.lengths[i],b.count,eapols,static_cast<UInt32>(s.stage));
                 Ath10k::rxDrop(s,Ath10k::ConnectionState::EAPOL);return;}}
+        else if(!s.portAuthorized){Ath10k::rxDrop(s,Ath10k::ConnectionState::Port);return;}
         else if(!(Ath10k::connLE32(b.descriptor+12)&(1u<<13))){Ath10k::rxDrop(s,Ath10k::ConnectionState::Plaintext);return;}
     }
     if(eapols>4-s.eapolCount){Ath10k::rxDrop(s,Ath10k::ConnectionState::EAPOL);return;}
@@ -535,7 +538,7 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
             }
             bcopy(frame,s.eapolFrames[s.eapolWrite],length);s.eapolLength[s.eapolWrite]=static_cast<UInt16>(length);
             s.eapolWrite=(s.eapolWrite+1)%4;++s.eapolCount;
-        }else if(_networkLinkUp){
+        }else if(_networkLinkUp && (!s.secure || s.portAuthorized)){
             if(!s.multicast.accepts(frame)){++s.multicast.dropped;continue;}
             mbuf_t packet=takeRXPacket(length);
             if(!packet || mbuf_copyback(packet,0,length,frame,MBUF_DONTWAIT)){
@@ -833,7 +836,7 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
                 if(!s.rekeySkipGroup){UInt64 pn=0;for(unsigned i=0;i<6;++i)pn|=UInt64(s.groupRSC[i])<<(8*i);for(auto &v:s.groupPN)v=pn;bzero(s.groupSeqValid,sizeof(s.groupSeqValid));}
                 s.rekeyKind=0;s.rekeySkipGroup=false;
             }
-            ++s.securityGeneration;s.portAuthorized=true;networkLink(true);
+            ++s.securityGeneration;++s.rxKeyEpoch;s.portAuthorized=true;networkLink(true);
             IOLog("Ath10kMac: WPA2 port authorized generation=%u peer=%u peers=%u channel=%u ap-step=%u\n",
                 s.securityGeneration,s.peerId,s.peerCount,s.operatingChannel,s.maintenance.step);
             if(getOutputQueue())getOutputQueue()->service(1);

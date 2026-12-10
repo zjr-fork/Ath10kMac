@@ -941,6 +941,20 @@ int main(){
         adjacent._wmiBSS.entries[0].advertisedChannel=ch;
         assert(!strcmp(Ath10k::selectOpenBSS(cs,adjacent._wmiBSS),"dfs-connection-not-supported"));
     }
+    // The selected AP can reduce effective power, never the configured ceiling.
+    adjacent._wmiBSS.entries[0].rxChannel=1;adjacent._wmiBSS.entries[0].advertisedChannel=1;
+    auto &candidateAP=adjacent._wmiBSS.entries[0];candidateAP.countryPresent=true;candidateAP.countryLength=6;
+    const UInt8 lowPowerCountry[]={'U','S',' ',1,11,5};memcpy(candidateAP.country,lowPowerCountry,6);
+    cs.configuredPowerHalfDbm=20;
+    assert(!Ath10k::selectOpenBSS(cs,adjacent._wmiBSS));
+    assert(cs.txPowerHalfDbm<20 && cs.configuredPowerHalfDbm==20);
+    const UInt8 reduced=cs.txPowerHalfDbm;candidateAP.rates[0]=0xff;
+    assert(!strcmp(Ath10k::selectOpenBSS(cs,adjacent._wmiBSS),"unsupported-basic-rate"));
+    assert(cs.txPowerHalfDbm==reduced && cs.ap.rates[0]!=0xff);
+    candidateAP.rates[0]=0x82;candidateAP.countryPresent=false;
+    assert(!Ath10k::selectOpenBSS(cs,adjacent._wmiBSS) && cs.txPowerHalfDbm==20);
+    cs.txPowerHalfDbm=6;Ath10k::resetDisconnected(cs);
+    assert(cs.configuredPowerHalfDbm==20 && cs.txPowerHalfDbm==20);
     adjacent.releaseWMIRuntime();
     ConnectionDriver hold;hold.suppressCompletion=true;hold.connect();
     assert(!hold.networkUp && hold._connection.authReply && hold._connection.txOwned);

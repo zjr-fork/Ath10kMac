@@ -115,7 +115,22 @@ static void firstOnlyMetadata(){
         assert(d.interface.frames.size()==2 && s.rxReasons[ConnectionState::Port]==1 && s.pairPN[0]==30);
     }
 }
+static void authorizationTransition(){
+    Ath10kPCIDevice d;auto &s=d._connection;s.stage=LinkStage::Connected;
+    s.secure=s.portAuthorized=s.firmwareReorder=true;s.securityPhase=5;
+    s.peerId=7;s.peerCount=1;s.peerIDs[0]=1u<<7;s.local[0]=s.bssid[0]=2;s.local[5]=1;s.bssid[5]=2;
+    UInt8 desc[2048];descriptor(desc,s,1,1);d.deliverNetworkRX(desc,1,7,0,2048);
+    assert(d._rxBatch.count==1);s.portAuthorized=false;d.finishNetworkRX();
+    assert(d.interface.frames.empty() && s.rxReasons[ConnectionState::Port]==1);
+    s.portAuthorized=true;d._rxBatch.reset();descriptor(desc,s,2,2);d.deliverNetworkRX(desc,1,7,0,2048);
+    ++s.rxKeyEpoch;d.finishNetworkRX();assert(d.interface.frames.empty() && s.rxReasons[ConnectionState::Key]==1);
+    d._rxBatch.reset();descriptor(desc,s,3,3);d.deliverNetworkRX(desc,1,7,0,2048);d.finishNetworkRX();
+    assert(d.interface.frames.size()==1);
+    s.portAuthorized=false;d._rxBatch.reset();descriptor(desc,s,4,4,false);desc[312]=0x88;desc[313]=0x8e;
+    d.deliverNetworkRX(desc,1,7,0,2048);d.finishNetworkRX();assert(s.eapolCount==1 && d.interface.frames.size()==1);
+}
 int main(){
+    authorizationTransition();
     firstOnlyMetadata();
     {
         Ath10kPCIDevice batch;auto &s=batch._connection;s.stage=LinkStage::Connected;

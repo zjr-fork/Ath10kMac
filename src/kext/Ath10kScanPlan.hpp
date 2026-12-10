@@ -11,6 +11,9 @@ static constexpr UInt32 kWMIScanChannelCount=sizeof(kWMIScanPlan)/sizeof(kWMISca
 static_assert(kWMIScanChannelCount<64,"scan masks use 64 bits");
 static constexpr UInt32 kWMIScanDwellMs=500, kWMIScanFastDwellMs=200;
 static constexpr UInt32 kWMIScanFirmwareMs=30000, kWMIScanHostMs=35000;
+// Cancellation has its own bounded drain window. A stuck CE/WMI STOP must
+// enter the normal runtime quiesce path rather than wait forever.
+static constexpr UInt32 kWMIScanStopHostMs=5000;
 // Conservative host descriptor ceiling, not a regulatory database or TX authorization.
 static constexpr UInt8 kWMIScanPowerHalfDbm=20;
 inline bool wmiScanChannelAllowed(UInt32 channel){

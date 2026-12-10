@@ -364,6 +364,10 @@ struct WMIChannelSample {
 };
 struct WMIScanState {
     UInt32 generation=0,id=0xa036;bool cancelRequested=false,stopSubmitted=false,stopConsumed=false;
+    // STOP_SCAN has two independent completion conditions: CE3 descriptor
+    // consumption and HTC credit return. Keep both until they have arrived.
+    bool stopCreditReturned=false,cancelTimerArmed=false;
+    UInt64 cancelStartedMs=0,cancelElapsedMs=0;
     bool connectedQuick=false;UInt32 connectedBand=0;
     char scanCountry[3]{};bool scanCountryValid=false;
     UInt32 stopSlot=0,stopNext=0;

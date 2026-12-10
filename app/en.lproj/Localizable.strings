@@ -222,3 +222,13 @@
 "ap-power-constraint-forbids-tx" = "Access point power constraint forbids transmission.";
 
 "Wake scan failed. Scan again to retry." = "Wake scan failed. Scan again to retry.";
+
+// Review fixes: DFS capability and Keychain deletion results.
+"The driver has not enabled DFS association. Choose a non-DFS channel." = "The driver has not enabled DFS association. Choose a non-DFS channel.";
+"Could not forget network" = "Could not forget network";
+"Keychain could not delete the saved password (error %d). The saved network was retained. Please try again." = "Keychain could not delete the saved password (error %d). The saved network was retained. Please try again.";
+"Some Keychain passwords could not be deleted. Their saved networks were retained. To retry, forget each network or turn automatic reconnect on and off again." = "Some Keychain passwords could not be deleted. Their saved networks were retained. To retry, forget each network or turn automatic reconnect on and off again.";
+
+"Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password." = "Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password.";
+
+"Security confirmation needed" = "Security confirmation needed";

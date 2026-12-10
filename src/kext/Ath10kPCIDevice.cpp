@@ -1316,12 +1316,15 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kWMIScanSubmitted",_wmiScan.submitted);
     setProperty("Ath10kWMIScanTxConsumed",_wmiScan.txConsumed);
     setProperty("Ath10kWMIScanCreditReturned",_wmiScan.creditReturned);
-    setProperty("Ath10kWMIScanSucceeded",_wmiScan.completed);
+    setProperty("Ath10kWMIScanSucceeded",_wmiScan.completed && !_wmiScan.failed && !_wmiScan.cancelRequested);
     setProperty("Ath10kWMIScanTxDMAOwned",_wmiScan.txOwned);
     setProperty("Ath10kWMIScanGeneration",_wmiScan.generation,32);
     setProperty("Ath10kWMIScanID",_wmiScan.id,32);
     setProperty("Ath10kWMIScanCancelRequested",_wmiScan.cancelRequested);
+    setProperty("Ath10kWMIScanStopSubmitted",_wmiScan.stopSubmitted);
     setProperty("Ath10kWMIScanStopConsumed",_wmiScan.stopConsumed);
+    setProperty("Ath10kWMIScanStopCreditReturned",_wmiScan.stopCreditReturned);
+    setProperty("Ath10kWMIScanCancelElapsedMs",_wmiScan.cancelElapsedMs,64);
     setProperty("Ath10kWMIScanStatus",_wmiScan.status);
     setProperty("Ath10kWMIScanElapsedMs",_wmiScan.elapsedMs,64);
     setProperty("Ath10kWMIScanStarted",_wmiScan.started);
@@ -1346,6 +1349,7 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
         Ath10k::regulatoryScanCountForModeBand(&scanPolicy,true,_wmiScan.connectedBand):0,32);
     setProperty("Ath10kWMIScanBand",_wmiScan.connectedQuick?"2.4GHz+5GHz":"both");
     setProperty("Ath10kWMIScanHostTimeoutMs",Ath10k::kWMIScanHostMs,32);
+    setProperty("Ath10kWMIScanStopTimeoutMs",Ath10k::kWMIScanStopHostMs,32);
     setProperty("Ath10kWMIScanPowerHalfDbm",Ath10k::kWMIScanPowerHalfDbm,32);
     setProperty("Ath10kWMIScanPowerSource","regdb-country-board-fw-bounds-and-host-ceiling");
     setProperty("Ath10kWMIScanChannelInfoCount",_wmiScan.channelInfoCount,32);
@@ -2746,6 +2750,19 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
         if(requested)scanPolicy.country=requested;
     }
     if (state.completed) return nullptr;
+
+    // A client may close or cancel before the first worker tick. There is no
+    // CE/DMA ownership in this case, so complete locally without submitting a
+    // START_SCAN command merely to cancel it again.
+    if(state.cancelRequested && !state.attempted){
+        state.attempted=true;state.startedMs=nowMs;state.elapsedMs=0;
+        state.cancelTimerArmed=true;state.cancelStartedMs=nowMs;state.cancelElapsedMs=0;
+        state.completed=true;state.status="scan-cancelled-before-submit";
+        return nullptr;
+    }
+    if(state.cancelRequested && !state.cancelTimerArmed){
+        state.cancelTimerArmed=true;state.cancelStartedMs=nowMs;state.cancelElapsedMs=0;
+    }
     if (!state.attempted && (_connection.stats.step || _connection.maintenance.step || _connection.radio.step || _connection.radio.appliedPS))return nullptr;
     if (!state.attempted) {
         state.attempted=true;state.startedMs=nowMs;state.status="scan-prerequisite";
@@ -2754,6 +2771,17 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
             !_htcWMIControl.connected || _htcWMIControl.uplinkPipe!=3 ||
             _htcWMIControl.maxMessageSize<Ath10k::kWMIScanFrameBytes-8 || _wmi.credits.outstanding ||
             !_wmiTxBuffer.allocated() || !_ceSrcRings[3].allocated()) return state.status;
+
+        const UInt32 plannedChannels=Ath10k::regulatoryScanCountForModeBand(&scanPolicy,fastFilter,band);
+        if(!plannedChannels){
+            // No legal channels is a scan result, not a failed WMI runtime.
+            // No descriptor, credit or DMA ownership has been acquired.
+            state.failed=true;state.completed=true;state.status="scan-no-legal-channels";
+            ATH10K_LOG_WARN("scan","no-legal-channels generation=%u country=%s",state.generation,
+                scanPolicy.country?scanPolicy.country->alpha2:"unknown");
+            return nullptr;
+        }
+
         Ath10k::CESnapshot snap{};
         const UInt32 entries=Ath10k::kCEHostConfig[3].srcEntries;
         state.status="scan-ce3-state";
@@ -2782,65 +2810,128 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
         state.submitted=true;state.status="waiting-for-scan-events";
         IOLog("Ath10kMac: WMI START_SCAN SUBMITTED id=0x%x request=0xa001 vdev=0 mode=%s channels=%u dwell=%u passive=%s sequence=9 bytes=%u credits=%u outstanding=%u\n",
               state.id,quick?"connected-fast":(fast?"initial-fast":"manual-full"),
-              Ath10k::regulatoryScanCountForModeBand(&scanPolicy,fastFilter,band),
+              plannedChannels,
               activeProbe?150u:(_connection.stage==Ath10k::LinkStage::Connected?150u:(fast?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),
               activeProbe?"no":"yes",
               Ath10k::htcReadLE16(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress())+2)+8,_wmi.credits.available,_wmi.credits.outstanding);
     }
-    if (!state.submitted) return state.status; // No retry after any failed attempt.
-    state.elapsedMs=nowMs-state.startedMs;
+    if (!state.submitted) return state.status; // No retry after any failed transport attempt.
+
+    state.elapsedMs=nowMs>=state.startedMs?nowMs-state.startedMs:0;
+    state.cancelElapsedMs=state.cancelTimerArmed && nowMs>=state.cancelStartedMs
+        ?nowMs-state.cancelStartedMs:0;
+
     UInt32 read=0xffffffffu;
     if(!state.txConsumed){
         if (!_regs.read32(Ath10k::ceBaseAddress(3)+Ath10k::kCECurrentSrcRead,read) ||
             (read!=state.txSlot && read!=state.txNext)) {state.status="scan-tx-index";return state.status;}
         state.txConsumed=read==state.txNext;
     }
-    state.creditReturned=_wmi.credits.outstanding==0;
+    // Keep the START_SCAN credit result immutable once STOP_SCAN has been
+    // submitted; STOP_SCAN has its own independently tracked credit flag.
+    if(!state.stopSubmitted && !state.creditReturned)state.creditReturned=_wmi.credits.outstanding==0;
     if(state.txConsumed && state.creditReturned && !state.stopSubmitted)state.txOwned=false;
-    if(state.cancelRequested && state.txConsumed && state.creditReturned && !state.terminal){
-        if(!state.stopSubmitted){
+
+    const char *cancelWait=nullptr;
+    if(state.cancelRequested && !state.terminal && !state.stopSubmitted){
+        if(!state.txConsumed){cancelWait="start-tx";state.status="scan-cancel-wait-start-tx";}
+        else if(!state.creditReturned){cancelWait="start-credit";state.status="scan-cancel-wait-start-credit";}
+        else if(_connection.wmiOwned || _wmi.credits.outstanding || _connection.stats.step ||
+                _connection.maintenance.step || _connection.radio.step){cancelWait="wmi-owned";state.status="scan-stop-wait-wmi";}
+        else {
             Ath10k::CESnapshot snap{};const UInt32 entries=Ath10k::kCEHostConfig[3].srcEntries;
-            if(_connection.wmiOwned || !Ath10k::readCESnapshot(_regs,3,snap) || snap.currentSrcRead!=snap.srcWriteIndex)return nullptr;
-            if(!Ath10k::buildWMIStopScan(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress()),static_cast<UInt32>(_wmiTxBuffer.length()),_htcWMIControl.endpoint,state.id,static_cast<UInt8>(_connection.wmiSequence++)))return "scan-stop-build";
-            state.stopSlot=snap.srcWriteIndex;state.stopNext=Ath10k::ceRingNext(snap.srcWriteIndex,entries);
-            auto *ring=static_cast<Ath10k::CEDescriptor32 *>(_ceSrcRings[3].virtualAddress());auto &desc=ring[snap.srcWriteIndex];
-            bzero(&desc,sizeof(desc));desc.address=static_cast<UInt32>(_wmiTxBuffer.dmaAddress());desc.nbytes=32;desc.flags=static_cast<UInt16>(_htcWMIControl.endpoint<<2);
-            if(!_wmiTxBuffer.syncForDevice() || !_ceSrcRings[3].syncForDevice() || !_wmi.credits.reserve(32))return "scan-stop-sync";
-            state.txOwned=true;UInt32 back=0;const UInt32 doorbell=Ath10k::ceBaseAddress(3)+Ath10k::kCESrcWriteIndex;
-            if(!_regs.write32(doorbell,state.stopNext) || !_regs.read32(doorbell,back) || back!=state.stopNext)return "scan-stop-doorbell";
-            state.stopSubmitted=true;return nullptr;
+            // Validate DMA storage and hardware indices before touching the ring.
+            if(!_wmiTxBuffer.allocated() || !_ceSrcRings[3].allocated() ||
+               !_wmiTxBuffer.virtualAddress() || !_ceSrcRings[3].virtualAddress() ||
+               _wmiTxBuffer.length()<32 || _ceSrcRings[3].bytes()<entries*sizeof(Ath10k::CEDescriptor32) ||
+               !Ath10k::readCESnapshot(_regs,3,snap) || !validateBMIPipeStructure(3,snap) ||
+               snap.srcWriteIndex>=entries || snap.currentSrcRead>=entries)return "scan-stop-ce3-state";
+            if(snap.currentSrcRead!=snap.srcWriteIndex){cancelWait="ring-busy";state.status="scan-stop-wait-ring";}
+            else if(state.cancelElapsedMs<Ath10k::kWMIScanStopHostMs){
+                if(!_ceSrcRings[3].syncFromDevice())return "scan-stop-ce3-sync";
+                if(!Ath10k::buildWMIStopScan(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress()),static_cast<UInt32>(_wmiTxBuffer.length()),_htcWMIControl.endpoint,state.id,static_cast<UInt8>(_connection.wmiSequence++)))return "scan-stop-build";
+                state.stopSlot=snap.srcWriteIndex;state.stopNext=Ath10k::ceRingNext(snap.srcWriteIndex,entries);
+                auto *ring=static_cast<Ath10k::CEDescriptor32 *>(_ceSrcRings[3].virtualAddress());auto &desc=ring[snap.srcWriteIndex];
+                bzero(&desc,sizeof(desc));desc.address=static_cast<UInt32>(_wmiTxBuffer.dmaAddress());desc.nbytes=32;desc.flags=static_cast<UInt16>(_htcWMIControl.endpoint<<2);
+                if(!_wmiTxBuffer.syncForDevice() || !_ceSrcRings[3].syncForDevice() || !_wmi.credits.reserve(32))return "scan-stop-sync";
+                state.txOwned=true;state.stopCreditReturned=false;UInt32 back=0;const UInt32 doorbell=Ath10k::ceBaseAddress(3)+Ath10k::kCESrcWriteIndex;
+                if(!_regs.write32(doorbell,state.stopNext) || !_regs.read32(doorbell,back) || back!=state.stopNext)return "scan-stop-doorbell";
+                state.stopSubmitted=true;state.status="scan-stop-submitted";
+            }
         }
     }
-    if(state.stopSubmitted && !state.stopConsumed){
-        if(!_regs.read32(Ath10k::ceBaseAddress(3)+Ath10k::kCECurrentSrcRead,read))return "scan-stop-index";
-        state.stopConsumed=read==state.stopNext;
-        if(state.stopConsumed && !_wmi.credits.outstanding)state.txOwned=false;
+
+    // Once released, CE3 and the credit pool may be used by other WMI work.
+    // Never revalidate a descriptor or credit that this scan no longer owns.
+    if(state.stopSubmitted && state.txOwned){
+        Ath10k::CESnapshot snap{};const UInt32 entries=Ath10k::kCEHostConfig[3].srcEntries;
+        if(!_ceSrcRings[3].allocated() || !_ceSrcRings[3].virtualAddress() ||
+           state.stopSlot>=entries || state.stopNext>=entries ||
+           !Ath10k::readCESnapshot(_regs,3,snap) || !validateBMIPipeStructure(3,snap) ||
+           snap.srcWriteIndex!=state.stopNext || snap.currentSrcRead>=entries ||
+           (state.stopConsumed?snap.currentSrcRead!=state.stopNext:
+               (snap.currentSrcRead!=state.stopSlot && snap.currentSrcRead!=state.stopNext)))return "scan-stop-index";
+        if(!state.stopConsumed && snap.currentSrcRead==state.stopNext){
+            if(!_ceSrcRings[3].syncFromDevice())return "scan-stop-ce3-sync";
+            state.stopConsumed=true;
+        }
+        // Credits may be returned before or after CE3 consumes the descriptor.
+        // Do not release the shared TX buffer until both observations agree.
+        if(!state.stopCreditReturned)state.stopCreditReturned=_wmi.credits.outstanding==0;
+        if(state.stopConsumed && state.stopCreditReturned)state.txOwned=false;
+        else if(!state.stopConsumed){cancelWait="stop-tx";state.status="scan-stop-wait-tx";}
+        else {cancelWait="stop-credit";state.status="scan-stop-wait-credit";}
     }
-    if (state.failed) {
-        state.status="scan-firmware-failed";
-        ATH10K_LOG_ERROR("scan","firmware-failed id=0x%x events=%u mgmt=%u channel-info=%u visited=0x%llx elapsed-ms=%llu",
-            state.id,state.eventCount,state.mgmtCount,state.channelInfoCount,
-            static_cast<unsigned long long>(state.visitedMask),
-            static_cast<unsigned long long>(state.elapsedMs));
+
+    const bool transportComplete=!state.txOwned && state.txConsumed && state.creditReturned &&
+        (state.started || state.cancelRequested || state.failed) && state.terminal &&
+        (!state.stopSubmitted || (state.stopConsumed && state.stopCreditReturned));
+    if(transportComplete){
+        state.completed=true;
+        if(state.failed){
+            // A well-formed terminal failure is a failed scan, not a failed
+            // WMI runtime. CE3 and HTC ownership are already fully returned.
+            state.status="scan-firmware-failed";
+            ATH10K_LOG_WARN("scan","firmware-failed id=0x%x events=%u mgmt=%u channel-info=%u visited=0x%llx elapsed-ms=%llu; runtime remains active",
+                state.id,state.eventCount,state.mgmtCount,state.channelInfoCount,
+                static_cast<unsigned long long>(state.visitedMask),
+                static_cast<unsigned long long>(state.elapsedMs));
+        }else{
+            state.status="scan-completed";
+            IOLog("Ath10kMac: WMI START_SCAN PASS id=0x%x mode=%s channels=%u dwell=%u passive=%s started=%s completed=yes reason=%u tx-consumed=yes credit-returned=yes elapsed=%llu ms\n",
+                  state.id,quick?"connected-fast":(fast?"initial-fast":"manual-full"),
+                  Ath10k::regulatoryScanCountForModeBand(&scanPolicy,fastFilter,band),
+                  activeProbe?150u:(_connection.stage==Ath10k::LinkStage::Connected?150u:(fast?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),
+                  activeProbe?"no":"yes",state.started?"yes":"no",state.reason,
+                  static_cast<unsigned long long>(state.elapsedMs));
+        }
+        return nullptr;
+    }
+
+    if(state.cancelRequested && state.cancelTimerArmed && state.cancelElapsedMs>=Ath10k::kWMIScanStopHostMs){
+        if(!state.txConsumed)state.status="scan-cancel-start-tx-timeout";
+        else if(!state.creditReturned)state.status="scan-cancel-start-credit-timeout";
+        else if(state.stopSubmitted && !state.stopConsumed)state.status="scan-stop-tx-timeout";
+        else if(state.stopSubmitted && !state.stopCreditReturned)state.status="scan-stop-credit-timeout";
+        else if(cancelWait && !strcmp(cancelWait,"wmi-owned"))state.status="scan-stop-wmi-busy-timeout";
+        else if(cancelWait && !strcmp(cancelWait,"ring-busy"))state.status="scan-stop-ring-busy-timeout";
+        else if(!state.stopSubmitted)state.status="scan-stop-submit-timeout";
+        else state.status="scan-stop-event-timeout";
+        ATH10K_LOG_ERROR("scan","cancel-timeout status=%s id=0x%x cancel-elapsed-ms=%llu tx-consumed=%u credit-returned=%u stop-submitted=%u stop-consumed=%u stop-credit-returned=%u terminal=%u",
+            state.status,state.id,static_cast<unsigned long long>(state.cancelElapsedMs),state.txConsumed,
+            state.creditReturned,state.stopSubmitted,state.stopConsumed,state.stopCreditReturned,state.terminal);
         return state.status;
     }
-    if (state.elapsedMs>=Ath10k::kWMIScanHostMs) {
+
+    // Uncancelled scans retain the original 35-second deadline. Cancelled
+    // scans instead use the bounded cancellation drain window above.
+    if (!state.cancelRequested && state.elapsedMs>=Ath10k::kWMIScanHostMs) {
         state.status=!state.txConsumed?"scan-tx-timeout":
             (!state.creditReturned?"scan-credit-timeout":(!state.started?"scan-start-timeout":"scan-completion-timeout"));
         ATH10K_LOG_ERROR("scan","timeout status=%s id=0x%x elapsed-ms=%llu tx-consumed=%u credit-returned=%u started=%u terminal=%u events=%u",
             state.status,state.id,static_cast<unsigned long long>(state.elapsedMs),state.txConsumed,
             state.creditReturned,state.started,state.terminal,state.eventCount);
         return state.status;
-    }
-    if (state.txConsumed && state.creditReturned && (state.started || state.cancelRequested) && state.terminal && (!state.stopSubmitted || state.stopConsumed)) {
-        state.completed=true;state.status="scan-completed";
-        // Success requires correlated STARTED and COMPLETED(reason=0), plus TX/credit.
-        IOLog("Ath10kMac: WMI START_SCAN PASS id=0x%x mode=%s channels=%u dwell=%u passive=%s started=%s completed=yes reason=%u tx-consumed=yes credit-returned=yes elapsed=%llu ms\n",
-              state.id,quick?"connected-fast":(fast?"initial-fast":"manual-full"),
-              Ath10k::regulatoryScanCountForModeBand(&scanPolicy,fastFilter,band),
-              activeProbe?150u:(_connection.stage==Ath10k::LinkStage::Connected?150u:(fast?Ath10k::kWMIScanFastDwellMs:Ath10k::kWMIScanDwellMs)),
-              activeProbe?"no":"yes",
-              state.started?"yes":"no",state.reason,static_cast<unsigned long long>(state.elapsedMs));
     }
     return nullptr;
 }

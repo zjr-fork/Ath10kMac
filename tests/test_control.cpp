@@ -70,7 +70,8 @@ static void extensionTests(){
  d._wmiScan.completed=false;d._wmiScan.cancelRequested=false;
  s.maintenance.step=8;assert(call(RekeyGroup)==kIOReturnBusy && s.portAuthorized);s.maintenance.step=0;
  s.stats.step=2;assert(call(RekeyGroup)==kIOReturnBusy && s.portAuthorized);s.stats.step=0;
- assert(call(RekeyGroup)==0 && d._wmiScan.cancelRequested && s.rekeyKind==1 && s.securityPhase==2 && !s.portAuthorized);
+ const auto rxEpoch=s.rxKeyEpoch;
+ assert(call(RekeyGroup)==0 && d._wmiScan.cancelRequested && s.rekeyKind==1 && s.securityPhase==2 && !s.portAuthorized && s.rxKeyEpoch==rxEpoch+1);
  assert(call(RekeyGroup)==kIOReturnBusy);
  d._wmiScan.completed=true;
  s.rekeyKind=0;s.portAuthorized=true;s.securityPhase=5;
@@ -106,6 +107,12 @@ int main(){
  auto &ap=d._wmiBSS.entries[0];d._wmiBSS.count=1;ap.bssid[0]=2;ap.bssid[5]=7;ap.ssid[0]='T';ap.ssidLength=1;
  ap.capabilities=1;ap.beaconInterval=100;ap.rxChannel=1;ap.rates[0]=0x82;ap.rateCount=1;
  assert(call(BSS)==0 && o.length==52 && o.data[8]=='T');
+ // Rejected candidates must not overwrite the committed connection metadata.
+ {auto &state=d._connection;state.operatingChannel=36;state.ap.beaconInterval=77;state.txPowerHalfDbm=18;
+  r.length=9;r.data[0]=1;r.data[1]=0;memcpy(r.data+2,ap.bssid,6);r.data[8]='T';
+  ap.rates[0]=0xff;assert(call(Connect)==kIOReturnUnsupported);
+  assert(state.stage==Ath10k::LinkStage::Disabled && !d._controlOwner && state.ssidLength==0 && state.operatingChannel==36 && state.ap.beaconInterval==77 && state.txPowerHalfDbm==18);
+  ap.rates[0]=0x82;r.length=0;}
  // Binding a supplied SSID to a hidden BSSID is explicit and preserves RSN/security checks.
  ap.hidden=true;ap.ssidLength=0;r.index=1;r.length=9;r.data[0]=1;memcpy(r.data+2,ap.bssid,6);r.data[8]='T';
  d._wmiScan.failed=true;assert(call(Connect)==kIOReturnNotReady);d._wmiScan.failed=false;
