@@ -232,3 +232,6 @@
 "Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password." = "请手动选择并连接以确认已保存网络的安全类型。自动重连要求安全类型一致且密码可用。";
 
 "Security confirmation needed" = "需要确认安全类型";
+
+"Wi-Fi unavailable" = "Wi-Fi 不可用";
+"Enable Wi-Fi and the network interface before scanning or connecting." = "请先启用 Wi-Fi 和网络接口，再扫描或连接。";

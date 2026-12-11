@@ -27,7 +27,7 @@ class VersionSyncTests(unittest.TestCase):
         cases = [
             (KMOD, r'KMOD_EXPLICIT_DECL\([^,]+,\s*"([^"]+)"'),
             (USERCLIENT, r'strlcpy\(reinterpret_cast<char \*>\(o\.data\+68\),"([^"]+)"'),
-            (PCIDEVICE, r'IOLog\("Ath10kMac: start v([0-9.]+)'),
+            (PCIDEVICE, r'ATH10K_LOG_RAW_AT\(Ath10k::LogLevel::Warn, \"Ath10kMac: start v([0-9.]+)'),
             (PCIDEVICE, r'services in ([0-9.]+)\\n'),
             (PCIDEVICE, r'setProperty\("Ath10kDriverVersion", "([^"]+)"\)'),
             (RECOVERY, r'response\.data\+68\),"([^"]+)"'),

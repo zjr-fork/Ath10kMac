@@ -22,8 +22,14 @@ public:
  struct {UInt8 mac[6]{2,1,2,3,4,5};UInt32 requestedChainMask=3;} _wmiInit;
  struct {UInt32 htCapability=1,vhtCapability=0,rfChains=1;Ath10k::HTCCreditState credits{};} _wmi;
  bool _networkLinkUp=false,_networkEnabled=true,blocked=false;
+ bool _wifiEnabled=true;
+ bool inactive=false,_pmStopping=false;
+ void *_wmiWorkLoop=this;
+ bool isInactive(){return inactive;}
+ bool networkEnabled() const {return _networkEnabled && _wifiEnabled;}
  bool powerIOBlocked(){return blocked;}
  IOUserClient *_controlOwner=nullptr;
+ void setNetworkEnabled(bool,bool);
  static IOReturn controlAction(OSObject *,void *,void *,void *,void *);
  Ath10kPCIDevice(){_wmiScan.completed=true;}
  void fillControlInfo(AthControl::Response &){}
@@ -33,11 +39,36 @@ public:
  void endWMIRuntime(const char *){_wmiLive.active=false;_networkLinkUp=false;}
  const char *submitNetworkPacket(const UInt8 *,UInt32,bool,UInt64){_connection.txOwned=true;return nullptr;}
 };
+#include "network_enable_method.inc"
 #include "control_method.inc"
 #ifndef ATH10K_STACK_PROBE
+static void wifiIntentTests(){
+ using namespace AthControl;Ath10kPCIDevice d;IOUserClient a;Request r{};Response o{};
+ auto call=[&](Operation op){r.operation=op;return d.controlAction(&d,&a,&r,&o,nullptr);};
+ auto &s=d._connection;s.stage=Ath10k::LinkStage::Connected;s.secure=true;s.portAuthorized=true;
+ d._networkLinkUp=true;d._wmiScan.completed=false;d._controlOwner=&a;
+ assert(call(WiFiEnabled)==0 && !(o.flags&1024) && !d._wifiEnabled && d._networkEnabled);
+ assert(!d._networkLinkUp && s.cancelRequested && !s.portAuthorized && d._wmiScan.cancelRequested);
+ d.setNetworkEnabled(false,false);d.setNetworkEnabled(true,false);
+ assert(!d.networkEnabled() && !d._networkLinkUp && s.cancelRequested);
+ assert(call(Status)==0 && !(o.flags&1024));
+ assert(call(Scan)==kIOReturnNotReady);
+ r.index=1;assert(call(Scan)==0);
+ d.setNetworkEnabled(false,false);assert(call(WiFiEnabled)==0 && d._wifiEnabled && !d.networkEnabled());
+ r.index=0;assert(call(Status)==0 && !(o.flags&1024));
+ d.setNetworkEnabled(true,false);assert(d.networkEnabled() && !d._networkLinkUp && s.cancelRequested);
+ assert(call(ReceiveEAPOL)==kIOReturnNotReady);
+ d._controlOwner=nullptr;Ath10k::resetDisconnected(s);d._wmiScan.completed=true;
+ d.setNetworkEnabled(false,false);assert(d._wifiEnabled && !d.networkEnabled());
+ assert(call(Scan)==kIOReturnNotReady);d.setNetworkEnabled(true,false);
+ assert(call(Scan)==0);
+}
 static void extensionTests(){
  using namespace AthControl;Ath10kPCIDevice d;IOUserClient a,b;Request r{};Response o{};
  auto call=[&](Operation op,IOUserClient *who=nullptr){r.operation=op;return d.controlAction(&d,who?who:&a,&r,&o,nullptr);};
+ d.inactive=true;assert(call(Status)==kIOReturnNotReady);d.inactive=false;
+ d._pmStopping=true;assert(call(Info)==kIOReturnNotReady);d._pmStopping=false;
+ d._wmiWorkLoop=nullptr;assert(call(Scan)==kIOReturnNotReady);d._wmiWorkLoop=&d;
  r.index=2;assert(call(Scan)==kIOReturnNotReady);r.index=1;
  assert(call(Scan)==0 && !d._wmiScan.cancelRequested);r.index=0;
  r.length=2;r.data[0]='c';r.data[1]='n';
@@ -83,6 +114,7 @@ static void extensionTests(){
 
 int main(){
  extensionTests();
+ wifiIntentTests();
  // Fresh requests must reject invalid indices/lengths before mutating state.
  {using namespace AthControl;Ath10kPCIDevice x;IOUserClient c;Request q{};Response out{};
  auto invoke=[&](Operation op){q.operation=op;return x.controlAction(&x,&c,&q,&out,nullptr);};
@@ -100,8 +132,8 @@ int main(){
  auto call=[&](Operation op,IOUserClient *who=nullptr){if(!who)who=&a;r.operation=op;return d.controlAction(&d,who,&r,&o,nullptr);};
  r.version=2;assert(call(Status)==kIOReturnBadArgument);r.version=version;
  assert(call(Status)==0 && o.version==version && o.flags==(131|512|1024|2048));
- r.index=0;assert(call(WiFiEnabled)==0 && !d._networkEnabled);
- r.index=1;assert(call(WiFiEnabled)==0 && d._networkEnabled);
+ r.index=0;assert(call(WiFiEnabled)==0 && !d._wifiEnabled && d._networkEnabled);
+ r.index=1;assert(call(WiFiEnabled)==0 && d.networkEnabled());
  r.index=2;assert(call(WiFiEnabled)==kIOReturnBadArgument);r.index=0;
  assert(call(BSS)==kIOReturnNotFound);
  auto &ap=d._wmiBSS.entries[0];d._wmiBSS.count=1;ap.bssid[0]=2;ap.bssid[5]=7;ap.ssid[0]='T';ap.ssidLength=1;

@@ -59,7 +59,10 @@ private:
     }
     IOUserClient *_controlOwner=nullptr;
     bool _reprobeRequested=false,_systemSuspended=false;
+    // Restart attempt/failure bookkeeping is serialized by the hardware gate.
+    UInt32 _restartTerminationFailures=0;
     bool requestDeviceRestart();
+    static IOReturn controlRestartFailed(OSObject *,void *,void *,void *,void *);
     friend class Ath10kPMProviderObserver;
     IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
     IOLock *_pmTraceLock=nullptr;
@@ -152,7 +155,9 @@ private:
     const char *submitNetworkPacket(const UInt8 *,UInt32,bool,UInt64);
     IOWorkLoop *_networkWorkLoop=nullptr;
     IONetworkInterface *_networkInterface=nullptr;
-    bool _networkEnabled=false,_networkLinkUp=false;
+    bool _networkEnabled=false,_wifiEnabled=true,_networkLinkUp=false;
+    bool networkEnabled() const {return _networkEnabled && _wifiEnabled;}
+    void setNetworkEnabled(bool enabled,bool userIntent);
     Ath10k::ConnectionState _connection{};
     Ath10k::WMIEchoState _connectionEcho{};
     Ath10kDMABuffer _connectionCommand{},_packetBuffer{},_packetCommand{},_packetFragments{};

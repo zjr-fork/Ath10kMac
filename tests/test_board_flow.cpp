@@ -271,6 +271,8 @@ public:
     Ath10k::WMIEchoState _connectionEcho{};
     Buffer _connectionCommand{},_packetBuffer{},_packetCommand{},_packetFragments{};
     bool _networkEnabled=false,networkUp=false,_dataTXStalled=false;
+ bool _wifiEnabled=true;
+ bool networkEnabled() const {return _networkEnabled && _wifiEnabled;}
     bool &_networkLinkUp=networkUp;
     bool _rxDeliveryBatch=false;
     Ath10k::PerformanceState _perf{};

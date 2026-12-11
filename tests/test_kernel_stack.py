@@ -13,6 +13,8 @@ class KernelStackTests(unittest.TestCase):
             folder=Path(temp);(folder/'IOKit').mkdir()
             (folder/'IOKit/IOTypes.h').write_text('#pragma once\n#include <cstdint>\nusing UInt8=uint8_t;using UInt16=uint16_t;using UInt32=uint32_t;using UInt64=uint64_t;\n')
             (folder/'control_method.inc').write_text(source[source.index('IOReturn Ath10kPCIDevice::controlAction('):])
+            network=(ROOT/'src/kext/Ath10kNetwork.cpp').read_text()
+            (folder/'network_enable_method.inc').write_text(network[network.index('void Ath10kPCIDevice::setNetworkEnabled('):network.index('void Ath10kPCIDevice::networkLink(')])
             for opt in ('-O0','-O2'):
                 for report in folder.glob('*.su'):report.unlink()
                 target=folder/('stack'+opt[-1])

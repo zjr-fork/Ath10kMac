@@ -1,3 +1,4 @@
+#include "Ath10kDebug.hpp"
 #include "Ath10kPCIDevice.hpp"
 #include "Ath10kUserClient.hpp"
 #include <IOKit/IOLib.h>
@@ -50,18 +51,48 @@ IOReturn Ath10kPCIDevice::newUserClient(task_t task,void *security,UInt32 type,O
  *out=client;return kIOReturnSuccess;
 }
 bool Ath10kPCIDevice::requestDeviceRestart(){
- if(_systemSuspended || _reprobeRequested || !_pci || (powerIOBlocked() && !powerRestartAllowed()))return false;
+ if(isInactive() || _pmStopping || _systemSuspended || _reprobeRequested || !_pci ||
+    _dmaQuarantine || (powerIOBlocked() && !powerRestartAllowed()))return false;
  // Prepared is not a failed runtime: the deferred worker still owns
  // initialization. Do not terminate it from a wake/status poll.
  if(_wmiLive.prepared && !_wmiLive.active)return false;
  if(_wmiLive.active)endWMIRuntime("app-restart-requested");
- if(_dmaQuarantine)return false;
+ // A priority sleep notification can block I/O before taking this gate.
+ // Do not request termination if it arrived during quiescence.
+ if(_dmaQuarantine || (powerIOBlocked() && !powerRestartAllowed()))return false;
  _reprobeRequested=true;
+ setProperty("Ath10kRestartTerminationFailed",false);
  _pci->setProperty("Ath10kRecoveryPhase","restart-requested");
  _pci->setProperty("Ath10kRecoveryDetail","App requested guarded driver termination and PCI rematch");
  // Only prepare under the hardware gate. IOService termination runs after
  // runAction returns, so stop() can never release a currently executing gate.
  return true;
+}
+IOReturn Ath10kPCIDevice::controlRestartFailed(OSObject *owner,void *,void *,void *,void *){
+ auto *self=OSDynamicCast(Ath10kPCIDevice,owner);
+ if(!self)return kIOReturnBadArgument;
+ // A concurrent stop may already own the teardown/rematch. Never access
+ // its provider or change its decision after the service becomes inactive.
+ if(self->isInactive() || self->_pmStopping || !self->_pci || !self->_reprobeRequested)
+  return kIOReturnNotReady;
+ self->_reprobeRequested=false;
+ ++self->_restartTerminationFailures;
+ self->setProperty("Ath10kRestartTerminationFailed",true);
+ self->setProperty("Ath10kRestartTerminationFailures",self->_restartTerminationFailures,32);
+ // The old runtime was stopped before terminate(). Keep it stopped; a
+ // later Restart can retry termination without another reset. Do not set
+ // PowerState::needsRestart: PM teardown interprets it as a sleep handoff
+ // with independently verified DMA isolation. Preserve PM/quarantine state.
+ if(!self->_systemSuspended && !self->_dmaQuarantine &&
+    (!self->powerIOBlocked() || self->powerRestartAllowed())){
+  self->_wmiLive.status="restart-terminate-failed";
+  self->_connection.error="restart-terminate-failed";
+  self->setProperty("Ath10kWMIRuntimeStatus",self->_wmiLive.status);
+  self->setProperty("Ath10kConnectionError",self->_connection.error);
+  self->_pci->setProperty("Ath10kRecoveryPhase","restart-terminate-failed");
+  self->_pci->setProperty("Ath10kRecoveryDetail","Runtime stopped; IOService termination refused; guarded retry required");
+ }
+ return kIOReturnSuccess;
 }
 void Ath10kPCIDevice::fillControlInfo(AthControl::Response &o){
  Ath10k::htcWriteLE32(o.data,0x2ff|(_regulatory.stationDFS?256u:0u));Ath10k::htcWriteLE32(o.data+4,_wmiScan.generation);
@@ -80,20 +111,30 @@ void Ath10kPCIDevice::fillControlInfo(AthControl::Response &o){
  Ath10k::htcWriteLE32(o.data+108,(_wmiScan.completed?1u:0u)|(_wmiScan.failed?2u:0u)|(_wmiScan.cancelRequested?4u:0u)|(_wmiScan.started?8u:0u));
 }
 IOReturn Ath10kPCIDevice::controlRequest(IOUserClient *client,const AthControl::Request *r,AthControl::Response *o){
- if(!_wmiWorkLoop || isInactive()){
-   ATH10K_LOG_WARN("app","request-not-ready operation=%u workloop=%u inactive=%u",
-       r->operation,_wmiWorkLoop!=nullptr,isInactive());
-   return kIOReturnNotReady;
- }
- // Keep this object alive if termination detaches its clients immediately.
+ // The network WorkLoop is the same gate used by WMI, but its owner
+ // reference lives until free(), not stop(). Keep this device retained
+ // across both gated actions and the out-of-gate termination call.
  retain();
- IOReturn result=_wmiWorkLoop->runAction(controlAction,this,client,const_cast<AthControl::Request *>(r),o);
+ auto *loop=getWorkLoop();
+ if(!loop || isInactive()){
+   ATH10K_LOG_WARN("app","request-not-ready operation=%u workloop=%u inactive=%u",
+       r->operation,loop!=nullptr,isInactive());
+   release();return kIOReturnNotReady;
+ }
+ IOReturn result=loop->runAction(controlAction,this,client,const_cast<AthControl::Request *>(r),o);
  // NotReady 是 App 轮询时的正常空结果，只有真正的异常返回才记录。
  if(result!=kIOReturnSuccess && result!=kIOReturnNotReady)
    ATH10K_LOG_WARN_RL("app",64,"request-action-failed operation=%u result=0x%x",
        r->operation,static_cast<unsigned>(result));
  if(result==kIOReturnSuccess && r->operation==AthControl::Restart){
-  if(!terminate(kIOServiceRequired)){_reprobeRequested=false;result=kIOReturnNotReady;}
+  if(!terminate(kIOServiceRequired)){
+   // The retained network loop is still valid even if stop released the
+   // WMI reference. Never roll back the flag from outside the gate.
+   const IOReturn recovery=loop->runAction(controlRestartFailed,this);
+   ATH10K_LOG_WARN("app","restart-terminate-failed rollback=0x%x",static_cast<unsigned>(recovery));
+   (void)recovery;
+   result=kIOReturnNotReady;
+  }
  }
  release();return result;
 }
@@ -108,6 +149,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
    uint64_t t=0,n=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&n);
    if(Ath10k::requestDisconnect(s,n/1000000u)){s.diagnostics.cancelOrigin=s.diagnostics.lastCancelOrigin="client-close";self->networkLink(false);self->publishConnection();}
    else if(self->_wmiLive.active && s.stage!=Ath10k::LinkStage::Disabled){s.diagnostics.cancelOrigin="client-close";s.cancelRequested=true;s.portAuthorized=false;self->networkLink(false);self->publishConnection();}}return kIOReturnSuccess;}
+  if(self->isInactive() || self->_pmStopping || !self->_wmiWorkLoop)return kIOReturnNotReady;
   const auto &r=*static_cast<const Request *>(input);auto &o=*static_cast<Response *>(output);
   auto reject=[&](IOReturn code,const char *reason)->IOReturn{
     (void)reason;
@@ -118,7 +160,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
   if(!validRequestShape(r))
     return reject(kIOReturnBadArgument,"request-invalid");
  bzero(&o,sizeof(o));o.version=version;o.stage=static_cast<UInt32>(s.stage);o.phase=s.securityPhase;
- o.flags=128|512|2048|(self->_networkEnabled?1024:0)|((self->_wmiScan.attempted && !self->_wmiScan.completed)?256:0)|(s.disconnect!=Ath10k::DisconnectStage::None?64:0)|(self->_wmiLive.active?1:0)|(self->_wmiScan.completed?2:0)|(self->_networkLinkUp?4:0)|(s.txOwned?8:0)|(s.secure?16:0)|(s.eapolTxFailed?32:0);
+ o.flags=128|512|2048|(self->networkEnabled()?1024:0)|((self->_wmiScan.attempted && !self->_wmiScan.completed)?256:0)|(s.disconnect!=Ath10k::DisconnectStage::None?64:0)|(self->_wmiLive.active?1:0)|(self->_wmiScan.completed?2:0)|(self->_networkLinkUp?4:0)|(s.txOwned?8:0)|(s.secure?16:0)|(s.eapolTxFailed?32:0);
  o.count=self->_wmiBSS.count;bcopy(s.local,o.local,6);bcopy(s.bssid,o.bssid,6);
  if(s.stage==Ath10k::LinkStage::Disabled)bcopy(self->_wmiInit.mac,o.local,6);
  strlcpy(o.error,s.error,sizeof(o.error));
@@ -144,23 +186,14 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
  }
   if(self->powerIOBlocked())return reject(kIOReturnNotReady,"power-blocked");
   if(!self->_wmiLive.active)return reject(kIOReturnNotReady,"runtime-inactive");
-  if(s.disconnect!=Ath10k::DisconnectStage::None)return reject(kIOReturnBusy,"disconnect-active");
  if(r.operation==WiFiEnabled){
    if(self->_controlOwner && self->_controlOwner!=who)return reject(kIOReturnNotPermitted,"wifi-owner");
    if(r.index>1 || r.length)return reject(kIOReturnBadArgument,"wifi-argument");
-  const bool enable=r.index!=0;
-  if(enable==self->_networkEnabled)return kIOReturnSuccess;
-  self->_networkEnabled=enable;
-  if(!enable){
-   if(s.stage!=Ath10k::LinkStage::Disabled){s.cancelRequested=true;s.portAuthorized=false;}
-   if(!self->_wmiScan.completed)self->_wmiScan.cancelRequested=true;
-   self->networkLink(false);
-  }else if(s.stage==Ath10k::LinkStage::Connected && !s.cancelRequested &&
-           (!s.secure || s.portAuthorized)){
-   self->networkLink(true);
-  }
-  self->publishConnection();return kIOReturnSuccess;
+  self->setNetworkEnabled(r.index!=0,true);
+  o.flags=(o.flags&~(1024u|4u))|(self->networkEnabled()?1024u:0u)|(self->_networkLinkUp?4u:0u);
+  return kIOReturnSuccess;
  }
+  if(s.disconnect!=Ath10k::DisconnectStage::None)return reject(kIOReturnBusy,"disconnect-active");
  if(r.operation==RadioOptions){
    if(self->_controlOwner && self->_controlOwner!=who)return reject(kIOReturnNotPermitted,"radio-owner");
    if(r.index>1 || r.length)return reject(kIOReturnBadArgument,"radio-argument");
@@ -170,6 +203,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
    if(self->_controlOwner && self->_controlOwner!=who)return reject(kIOReturnNotPermitted,"scan-owner");
    if(r.index>2)return reject(kIOReturnBadArgument,"scan-argument");
   if(r.index==1){if(!self->_wmiScan.completed)self->_wmiScan.cancelRequested=true;return kIOReturnSuccess;}
+   if(!self->networkEnabled())return reject(kIOReturnNotReady,"scan-network-disabled");
    if(r.index==2 && (s.stage!=Ath10k::LinkStage::Connected || !s.portAuthorized || !s.operatingChannel))
     return reject(kIOReturnNotReady,"scan-quick-not-connected");
    if(self->_wmiEvents.rfKill)return reject(kIOReturnNotReady,"rfkill");
@@ -223,7 +257,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
  if(r.operation==Connect){
    if(self->_wmiEvents.rfKill)return reject(kIOReturnNotReady,"connect-rfkill");
    if(self->_controlOwner || s.stage!=Ath10k::LinkStage::Disabled)return reject(kIOReturnExclusiveAccess,"connect-exclusive");
-   if(!self->_wmiScan.completed || self->_wmiScan.failed || self->_wmiScan.cancelRequested || !self->_networkEnabled)return reject(kIOReturnNotReady,"connect-scan-not-ready");
+   if(!self->_wmiScan.completed || self->_wmiScan.failed || self->_wmiScan.cancelRequested || !self->networkEnabled())return reject(kIOReturnNotReady,"connect-scan-not-ready");
    if(r.index>1 || r.length<9 || !r.data[0] || r.data[0]>32 || r.length!=8u+r.data[0] || r.data[1]>1 || (r.data[2]&1))return reject(kIOReturnBadArgument,"connect-argument");
   Ath10k::BSSSelection candidate{};Ath10k::initBSSSelection(candidate,s);
   candidate.regulatory=self->_regulatory;candidate.hiddenSSID=r.index==1;
@@ -249,17 +283,18 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
  if(r.operation==Cancel){
   if(!self->_wmiScan.completed)self->_wmiScan.cancelRequested=true;
   s.diagnostics.cancelOrigin="app-cancel";
-  IOLog("Ath10kMac: APP CANCEL stage=%u security=%u peers=%u first-error=%s\n",static_cast<UInt32>(s.stage),s.securityPhase,s.peerCount,s.error);
+  ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: [connection] app-cancel stage=%u security=%u peers=%u first-error=%s\n",static_cast<UInt32>(s.stage),s.securityPhase,s.peerCount,s.error);
   s.cancelRequested=true;s.portAuthorized=false;self->networkLink(false);self->publishConnection();return kIOReturnSuccess;
  }
  if(r.operation==Disconnect){
   uint64_t t=0,n=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&n);
    if(!Ath10k::requestDisconnect(s,n/1000000u))return reject(kIOReturnBusy,"disconnect-not-ready");
-  IOLog("Ath10kMac: APP DISCONNECT stage=%u security=%u peers=%u first-error=%s\n",static_cast<UInt32>(s.stage),s.securityPhase,s.peerCount,s.error);
+  ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: [connection] app-disconnect stage=%u security=%u peers=%u first-error=%s\n",static_cast<UInt32>(s.stage),s.securityPhase,s.peerCount,s.error);
   if(!self->_wmiScan.completed)self->_wmiScan.cancelRequested=true;
   self->networkLink(false);self->publishConnection();return kIOReturnSuccess;
  }
  if(r.operation==Abort){self->endWMIRuntime("app-disconnected-reload-required");return kIOReturnSuccess;}
+  if(!self->networkEnabled() || s.cancelRequested)return reject(kIOReturnNotReady,"security-network-disabled");
   if(!s.secure || s.stage!=Ath10k::LinkStage::Connected)return reject(kIOReturnNotReady,"secure-link-required");
  if(r.operation==ReceiveEAPOL){
    if(!s.eapolCount)return kIOReturnNotReady;
@@ -276,7 +311,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
   const char *e=self->submitNetworkPacket(r.data,r.length,false,ns/1000000u);
   if(e){self->endWMIRuntime(e);return kIOReturnError;}
   const UInt16 keyInfo=r.data[15]==3 && r.length>=21?AthSecurity::be16(r.data+19):0;
-  IOLog("Ath10kMac: EAPOL TX submit id=%u type=%u key-info=0x%04x bytes=%u security=%u\n",s.txId,r.data[15],keyInfo,r.length,s.securityPhase);
+  ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: [connection] eapol-tx-submit id=%u type=%u key-info=0x%04x bytes=%u security=%u\n",s.txId,r.data[15],keyInfo,r.length,s.securityPhase);
   return kIOReturnSuccess;
  }
  if(r.operation==RekeyGroup || r.operation==RekeyPair){

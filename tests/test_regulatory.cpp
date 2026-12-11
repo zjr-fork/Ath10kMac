@@ -46,6 +46,45 @@ static void rules(){
     for(unsigned i=0;i<count;++i){UInt32 freq=wmiReadLE32(list+28+i*28);assert(freq==wmiReadLE32(scan+120+i*4));assert(freq<=2472 || (freq>=5745 && freq<=5805));}
     p.low2=p.high2=2400;p.low5=p.high5=5000;assert(!buildWMIScanChannels(list,sizeof(list),2,&p));
 }
+static void scanIntersection(){
+    using namespace Ath10k;
+    RegulatoryPolicy p; p.country=regulatoryCountry("US");
+    assert(!configureRegulatory(p,0x64,2412,2472,5180,5825));
+    const auto base=p; p.scanCountry=regulatoryCountry("CN");
+    for(const auto &ch:kWMIScanPlan){
+        const auto c=ch.channel;
+        assert(regulatoryScanPower(p,c,false)<=regulatoryScanPower(base,c,false));
+        assert(regulatoryScanPower(p,c,true)<=regulatoryScanPower(base,c,true));
+        if(regulatoryScanChannelForMode(&p,c,true,true)){
+            assert(regulatoryScanChannel(base,c) && !channelNeedsDFS(c));
+            assert(regulatoryScanPower(p,c,true)>=regulatoryPower(base,c,c,20,false));
+        }
+    }
+    assert(!regulatoryScanChannel(p,13));
+    p=RegulatoryPolicy{};p.scanCountry=regulatoryCountry("US");
+    assert(regulatoryScanChannel(p,36) && !regulatoryScanChannelForMode(&p,36,true,true));
+    assert(regulatoryScanChannelForMode(&p,1,true,true));
+    assert(!regulatoryQuickScanActive(p,0)); // preserve passive 5 GHz coverage
+    p.stationDFS=true;assert(!regulatoryScanChannelForMode(&p,52,true,true));
+    p.country=regulatoryCountry("BR");p.scanCountry=nullptr;p.indoor=false;
+    assert(regulatoryScanChannel(p,36) && !regulatoryScanChannelForMode(&p,36,true,true));
+    p.indoor=true;assert(regulatoryScanChannelForMode(&p,36,true,true));
+    p.boardCountry=regulatoryCountry("00");assert(!regulatoryScanChannelForMode(&p,36,true,true));
+    p.boardCountry=nullptr;p.low5=5745;p.high5=5805;assert(!regulatoryScanChannel(p,36));
+    p=RegulatoryPolicy{};p.country=regulatoryCountry("US");
+    UInt8 frame[kWMIScanFrameBytes];
+    for(const auto &locale:kRegulatoryCountries){
+        p.scanCountry=&locale;
+        UInt32 count=regulatoryScanCountForModeBand(&p,true,0,true);
+        assert(buildWMIScan(frame,sizeof(frame),2,kWMIScanId,true,&p,true,0,true)==(count!=0));
+        if(!count)continue;
+        assert(wmiReadLE32(frame+80)==count);
+        for(UInt32 i=0;i<count;++i){
+            UInt32 n=wmiScanFrequencyIndex(wmiReadLE32(frame+120+4*i));assert(n<kWMIScanChannelCount);
+            assert(regulatoryScanChannelForMode(&p,wmiScanChannel(n),true,true));
+        }
+    }
+}
 static void serviceReady(){
     auto p=event();p.resize(p.size()+40);Ath10k::htcWriteLE16(p.data()+2,p.size()-8);
     unsigned o=p.size()-40;Ath10k::htcWriteLE16(p.data()+o,36);Ath10k::htcWriteLE16(p.data()+o+2,33);
@@ -58,7 +97,7 @@ static void serviceReady(){
     assert(Ath10k::parseWMIBootstrapEvent(bad.data(),bad.size(),2,state));
 }
 int main(){
-    rules();serviceReady();
+    rules();scanIntersection();serviceReady();
     {RegulatoryDriver d;for(unsigned t=1000;t<1250;t+=10)d.tick(t);
      assert(d._wmiLive.active && d.radioCommands==5 && d.lists==1 && d.scans==1 && d._regulatory.firmwareCapsValid);
      for(auto &r:d._wmiRadio)assert(r.completed && r.creditReturned && r.txConsumed);

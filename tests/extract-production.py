@@ -39,6 +39,7 @@ Path(sys.argv[1]).with_name('release_method.inc').write_text(s[start:end])
 start = s.index('bool Ath10kPCIDevice::htcRepostRuntimeReceive(')
 end = s.index('bool Ath10kPCIDevice::preparePCIeBringupParity(', start)
 network = Path('src/kext/Ath10kNetwork.cpp').read_text()
+Path(sys.argv[1]).with_name('network_enable_method.inc').write_text(network[network.index('void Ath10kPCIDevice::setNetworkEnabled('):network.index('void Ath10kPCIDevice::networkLink(')])
 Path(sys.argv[1]).with_name('network_rx_methods.inc').write_text(network[network.index('void Ath10kPCIDevice::deliverNetworkRX('):network.index('// All methods below run under')])
 network = network[network.index('const char *Ath10kPCIDevice::submitNetworkCE('):]
 Path(sys.argv[1]).with_name('htc_methods.inc').write_text(s[start:end] + network)

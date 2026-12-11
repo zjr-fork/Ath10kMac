@@ -368,19 +368,32 @@ struct WMIScanState {
     // consumption and HTC credit return. Keep both until they have arrived.
     bool stopCreditReturned=false,cancelTimerArmed=false;
     UInt64 cancelStartedMs=0,cancelElapsedMs=0;
-    bool connectedQuick=false;UInt32 connectedBand=0;
+    bool connectedQuick=false,activeProbe=false;UInt32 connectedBand=0;
     char scanCountry[3]{};bool scanCountryValid=false;
     UInt32 stopSlot=0,stopNext=0;
     bool attempted=false, submitted=false, txOwned=false, txConsumed=false;
     bool creditReturned=false, started=false, terminal=false, failed=false, completed=false;
     UInt32 txSlot=0, txNext=0, eventCount=0, lastType=0, reason=0, frequency=0;
-    UInt32 mgmtCount=0, mgmtBytes=0; UInt64 visitedMask=0;
+    UInt32 mgmtCount=0, mgmtBytes=0;
+    UInt64 plannedMask=0, visitedMask=0;
     UInt32 channelInfoCount=0, channelInfoErrors=0; UInt64 channelInfoMask=0;
     WMIChannelSample channels[kWMIScanChannelCount]{};
     WMIChannelSample firstChannels[kWMIScanChannelCount]{};
     UInt64 startedMs=0, elapsedMs=0;
     const char *status="not-run";
 };
+inline const char *wmiScanCoverageStatus(const WMIScanState &scan){
+    if(!scan.attempted)return "not-started";
+    if(scan.failed){
+        if(scan.completed && !scan.plannedMask)return "no-legal-channels";
+        return "failed";
+    }
+    if(scan.cancelRequested && scan.completed)return "cancelled";
+    if(!scan.submitted && !scan.completed)return "pending";
+    if(!scan.completed)return "in-progress";
+    if(!scan.plannedMask)return "not-planned";
+    return wmiScanCoverageComplete(scan.plannedMask,scan.visitedMask)?"complete":"partial";
+}
 static constexpr UInt32 kWMIScanFrameBytes=140+4*kWMIScanChannelCount;
 static constexpr UInt32 kWMIScanId=0xa036, kWMIScanRequestId=0xa001;
 inline bool buildWMIStopScan(UInt8 *f,UInt32 capacity,UInt8 endpoint,UInt32 id,UInt8 sequence){
@@ -392,7 +405,7 @@ inline bool buildWMIStopScan(UInt8 *f,UInt32 capacity,UInt8 endpoint,UInt32 id,U
     return true;
 }
 inline bool buildWMIScan(UInt8 *f, UInt32 capacity, UInt8 endpoint,UInt32 id=kWMIScanId,bool connected=false,const RegulatoryPolicy *policy=nullptr,bool fast=false,UInt32 band=0,bool active=false) {
-    const UInt32 count=regulatoryScanCountForModeBand(policy,fast,band),frameBytes=140+4*count;
+    const UInt32 count=regulatoryScanCountForModeBand(policy,fast,band,active),frameBytes=140+4*count;
     if (!f || !count || capacity<frameBytes || !endpoint || endpoint==255) return false;
     htcZero(f,frameBytes);
     f[0]=endpoint;f[1]=1;f[5]=9;
@@ -410,7 +423,7 @@ inline bool buildWMIScan(UInt8 *f, UInt32 capacity, UInt8 endpoint,UInt32 id=kWM
     htcWriteLE32(f+96,active?3u:0u); // upstream probe count for active scans.
     htcWriteLE16(f+116,static_cast<UInt16>(4*count));htcWriteLE16(f+118,16);
     UInt32 slot=0;for(UInt32 i=0;i<kWMIScanChannelCount;++i)
-        if(regulatoryScanChannelForModeBand(policy,wmiScanChannel(i),fast,band))htcWriteLE32(f+120+4*slot++,wmiScanFrequency(i));
+        if(regulatoryScanChannelForModeBand(policy,wmiScanChannel(i),fast,band,active))htcWriteLE32(f+120+4*slot++,wmiScanFrequency(i));
     const UInt32 tail=120+4*count;
     htcWriteLE16(f+tail+2,19); // empty SSID ARRAY_FIXED_STRUCT
     htcWriteLE16(f+tail+4,8);htcWriteLE16(f+tail+6,19);

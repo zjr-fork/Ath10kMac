@@ -1,3 +1,4 @@
+#include "Ath10kDebug.hpp"
 #include "Ath10kPCIDevice.hpp"
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -136,7 +137,7 @@ IOReturn Ath10kPCIDevice::controlPowerState(OSObject *owner,void *argument,void 
         }
     }
     self->publishPowerState();self->publishWMIRuntimeProperties();
-    IOLog("Ath10kMac: POWER event=%u suspended=%s device-on=%s root-sleep=%s restart=%s status=%s\n",
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: POWER event=%u suspended=%s device-on=%s root-sleep=%s restart=%s status=%s\n",
         static_cast<UInt32>(event),self->_systemSuspended?"yes":"no",p.deviceOn?"yes":"no",
         p.rootSleeping?"yes":"no",p.needsRestart?"yes":"no",p.status);
     return suspended && (!p.dmaIsolated || self->_dmaQuarantine)?kIOReturnError:kIOReturnSuccess;
@@ -156,7 +157,7 @@ IOReturn Ath10kPCIDevice::powerNotification(void *target,void *,UInt32 message,
     self->setProperty("Ath10kPowerLastNotification",static_cast<UInt64>(message),64);
     if(message==kIOMessageSystemCapabilityChange){
         if(!argument || argumentSize<sizeof(IOPMSystemCapabilityChangeParameters)){
-            IOLog("Ath10kMac: POWER invalid capability notification size=%lu\n",static_cast<unsigned long>(argumentSize));
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: POWER invalid capability notification size=%lu\n",static_cast<unsigned long>(argumentSize));
             return kIOReturnSuccess;
         }
         auto *note=static_cast<IOPMSystemCapabilityChangeParameters *>(argument);
@@ -168,7 +169,7 @@ IOReturn Ath10kPCIDevice::powerNotification(void *target,void *,UInt32 message,
         self->setProperty("Ath10kPowerCapabilityFrom",note->fromCapabilities,32);
         self->setProperty("Ath10kPowerCapabilityTo",note->toCapabilities,32);
         self->setProperty("Ath10kPowerCapabilityFlags",note->changeFlags,32);
-        IOLog("Ath10kMac: POWER capability flags=0x%x from=0x%x to=0x%x\n",note->changeFlags,note->fromCapabilities,note->toCapabilities);
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: POWER capability flags=0x%x from=0x%x to=0x%x\n",note->changeFlags,note->fromCapabilities,note->toCapabilities);
         if(note->changeFlags==kIOPMSystemCapabilityWillChange && hadCPU && !hasCPU){
             const IOReturn result=self->requestPowerEvent(Ath10k::PowerEvent::CapabilitySleep);
             self->setProperty("Ath10kPowerLastCapabilityResult",static_cast<UInt32>(result),32);
@@ -272,7 +273,7 @@ void Ath10kPCIDevice::pmTraceEvent(Ath10k::PMTraceEvent event,UInt32 a,UInt32 b,
     }
     IOLockUnlock(_pmTraceLock);
     if(!retained)return;
-    IOLog("Ath10kMac: PMTRACE id=%llx seq=%u event=%u a=0x%x b=0x%x c=0x%x uptime-ms=%llu\n",
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Verbose, "Ath10kMac: PMTRACE id=%llx seq=%u event=%u a=0x%x b=0x%x c=0x%x uptime-ms=%llu\n",
         static_cast<unsigned long long>(getRegistryEntryID()),sequence,static_cast<UInt32>(event),a,b,c,
         static_cast<unsigned long long>(ns/1000000u));
 }

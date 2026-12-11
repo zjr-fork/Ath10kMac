@@ -23,6 +23,8 @@ public:
     ConnectionState _connection{};RXBatch _rxBatch{};RXReorder _rxReorder{};RXDefrag _rxDefrag{};
     UInt8 _rxNormalized[kRXAssemblyBytes]{};
     bool _networkEnabled=true,_networkLinkUp=true,failAllocation=false;
+ bool _wifiEnabled=true;
+ bool networkEnabled() const {return _networkEnabled && _wifiEnabled;}
     bool _rxDeliveryBatch=false;UInt32 _rxDeliveryQueued=0;
     PerformanceState _perf{};
     mbuf_t takeRXPacket(UInt32 bytes){return allocatePacket(bytes);}

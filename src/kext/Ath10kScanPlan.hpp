@@ -67,16 +67,30 @@ inline UInt8 channelDefinitionPowerHalfDbm(UInt32 primary,UInt32 center,UInt32 w
     }
     return limit;
 }
+inline UInt8 regulatoryScanPower(const RegulatoryPolicy &p,UInt32 c,bool active){
+    if(!wmiScanChannelAllowed(c) || (active && channelNeedsDFS(c)))return 0;
+    UInt8 limit=regulatoryPower(p,c,c,20,active,active);
+    if(p.scanCountry){
+        const UInt8 requested=countryPower(p.scanCountry,c,20,p.indoor,active,false,active);
+        if(requested<limit)limit=requested;
+    }
+    return limit;
+}
 inline bool regulatoryScanChannel(const RegulatoryPolicy &p,UInt32 c){
-    return wmiScanChannelAllowed(c) && regulatoryPower(p,c,c,20,false)!=0;
+    return regulatoryScanPower(p,c,false)!=0;
 }
-// The first scan after boot only needs channels this driver can actually join.
-// DFS channels are receive-only here, so excluding them avoids spending most of
-// the startup scan budget on entries the app can never connect to.
 inline bool regulatoryScanChannelFast(const RegulatoryPolicy &p,UInt32 c){
-    return channelCanConnect(c) && regulatoryPower(p,c,c,20,false)!=0;
+    return channelCanConnect(c) && regulatoryScanChannel(p,c);
 }
-inline bool regulatoryScanChannelForMode(const RegulatoryPolicy *p,UInt32 c,bool fast){
+inline bool regulatoryScanChannelForMode(const RegulatoryPolicy *p,UInt32 c,bool fast,bool active=false){
+    if(active){
+        // START_SCAN has no per-channel TX power override. Never probe where
+        // the intersection is below the ceiling already programmed in the
+        // firmware's base SCAN_CHAN_LIST, even if receive would be legal.
+        if(!p || !fast || !channelCanConnect(c))return false;
+        const UInt8 programmed=regulatoryPower(*p,c,c,20,false);
+        return programmed && regulatoryScanPower(*p,c,true)>=programmed;
+    }
     if(fast)return p?regulatoryScanChannelFast(*p,c):channelCanConnect(c);
     return !p || regulatoryScanChannel(*p,c);
 }
@@ -86,14 +100,46 @@ inline UInt32 wmiScanBandForChannel(UInt32 c){return c<=14?2u:5u;}
 inline bool wmiScanChannelInBand(UInt32 c,UInt32 band){
     return !band || wmiScanBandForChannel(c)==band;
 }
-inline bool regulatoryScanChannelForModeBand(const RegulatoryPolicy *p,UInt32 c,bool fast,UInt32 band){
-    return wmiScanChannelInBand(c,band) && regulatoryScanChannelForMode(p,c,fast);
+inline bool regulatoryScanChannelForModeBand(const RegulatoryPolicy *p,UInt32 c,bool fast,UInt32 band,bool active=false){
+    return wmiScanChannelInBand(c,band) && regulatoryScanChannelForMode(p,c,fast,active);
 }
-inline UInt32 regulatoryScanCountForModeBand(const RegulatoryPolicy *p,bool fast,UInt32 band){
+inline UInt32 regulatoryScanCountForModeBand(const RegulatoryPolicy *p,bool fast,UInt32 band,bool active=false){
     UInt32 count=0;
     for(const auto &c:kWMIScanPlan)
-        if(regulatoryScanChannelForModeBand(p,c.channel,fast,band))++count;
+        if(regulatoryScanChannelForModeBand(p,c.channel,fast,band,active))++count;
     return count;
+}
+// A scan's planned set is the exact regulatory/mode/band-filtered set sent in
+// START_SCAN. Keep it separate from the physical channel table and from
+// channel-info samples, which are optional firmware telemetry.
+inline UInt64 regulatoryScanMaskForModeBand(const RegulatoryPolicy *p,bool fast,UInt32 band,bool active=false){
+    UInt64 mask=0;
+    for(UInt32 i=0;i<kWMIScanChannelCount;++i)
+        if(regulatoryScanChannelForModeBand(p,kWMIScanPlan[i].channel,fast,band,active))
+            mask|=1ULL<<i;
+    return mask;
+}
+inline UInt32 wmiScanMaskCount(UInt64 mask){
+    UInt32 count=0;
+    while(mask){mask&=mask-1;++count;}
+    return count;
+}
+inline UInt32 wmiScanVisitedPlannedCount(UInt64 plannedMask,UInt64 visitedMask){
+    return wmiScanMaskCount(plannedMask&visitedMask);
+}
+inline UInt32 wmiScanCoveragePercent(UInt64 plannedMask,UInt64 visitedMask){
+    const UInt32 planned=wmiScanMaskCount(plannedMask);
+    return planned?(wmiScanVisitedPlannedCount(plannedMask,visitedMask)*100u)/planned:0u;
+}
+inline bool wmiScanCoverageComplete(UInt64 plannedMask,UInt64 visitedMask){
+    return plannedMask && (visitedMask&plannedMask)==plannedMask;
+}
+// START_SCAN's active/passive flag applies to the entire command. Preserve
+// the full quick-scan receive coverage: if any intended channel cannot be
+// probed legally, use one passive quick scan instead of silently dropping it.
+inline bool regulatoryQuickScanActive(const RegulatoryPolicy &p,UInt32 band){
+    const UInt32 passive=regulatoryScanCountForModeBand(&p,true,band);
+    return passive && passive==regulatoryScanCountForModeBand(&p,true,band,true);
 }
 inline UInt32 regulatoryScanCountForMode(const RegulatoryPolicy *p,bool fast){
     UInt32 count=0;

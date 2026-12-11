@@ -201,7 +201,8 @@ static void noLegalChannelsTest(){
     assert(d._wmiScan.completed && d._wmiScan.failed && !d._wmiScan.submitted);
     assert(!d._wmiScan.txOwned && d._wmi.credits.outstanding==0 && d.scans==0);
     assert(d._wmiLive.active && d.resets==0);
-    assert(!strcmp(d._wmiScan.status,"scan-no-legal-channels"));d.releaseWMIRuntime();
+    assert(!strcmp(d._wmiScan.status,"scan-no-legal-channels"));
+    assert(!strcmp(Ath10k::wmiScanCoverageStatus(d._wmiScan),"no-legal-channels"));d.releaseWMIRuntime();
 }
 static void cancellationTimeoutTests(){
     const auto credit=std::vector<UInt8>{0,2,8,0,8,0,0,0,1,4,0,0,2,1,0,0};
@@ -283,15 +284,95 @@ static void recoverableScanFailureTests(){
     }
 }
 
+static void quickRegulatoryWorkerTests(){
+    // Exercise the production worker and capture the exact START_SCAN frame.
+    for(bool active:{false,true}){
+        ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
+        d.deliver(2,scanPacket(2));d.tick(1050);assert(d._wmiScan.completed);
+        d._wmiScan={};auto &scan=d._wmiScan;scan.generation=1;scan.id=0xa037;
+        scan.connectedQuick=true;scan.connectedBand=active?2u:0u;
+        scan.scanCountryValid=true;scan.scanCountry[0]='U';scan.scanCountry[1]='S';
+        d._connection.stage=Ath10k::LinkStage::Connected;d._connection.portAuthorized=true;
+        unsigned starts=0;
+        d._regs.tx3Consume=[&](){
+            const auto *f=static_cast<const UInt8 *>(d._wmiTxBuffer.virtualAddress());
+            assert(Ath10k::wmiReadLE32(f+8)==0x3001);++starts;
+            assert(scan.activeProbe==active);
+            assert(Ath10k::wmiReadLE32(f+72)==(active?0x30u:0x31u));
+            assert(Ath10k::wmiReadLE32(f+96)==(active?3u:0u));
+            const UInt32 n=Ath10k::wmiReadLE32(f+80);assert(n==(active?11u:20u));
+            for(UInt32 i=0;i<n;++i){const UInt32 freq=Ath10k::wmiReadLE32(f+120+i*4);
+                assert(freq<=2462 || (!active && freq>=5180));}
+            d.deliver(1,{0,2,8,0,8,0,0,0,1,4,0,0,2,1,0,0});
+        };
+        assert(!d.serviceWMIScan(1060) && scan.submitted && starts==1);
+        d.releaseWMIRuntime();
+    }
+    // Boot scanning may precede OS interface enable, but never user Wi-Fi off.
+    ScanDriver d;d.tick(1000);d.tick(1010);d.tick(1020);d._wifiEnabled=false;d.tick(1030);
+    assert(d._wmiScan.completed && d._wmiScan.cancelRequested && !d._wmiScan.submitted);
+    assert(!d._wmiScan.txOwned && d.scans==0 && d._wmi.credits.outstanding==0 && d._wmiLive.active);
+    d.releaseWMIRuntime();
+}
 static void cancelBeforeSubmitTests(){
     ScanDriver d;d.tick(1000);d.tick(1010);d.tick(1020);
     assert(!d._wmiScan.attempted);
     d._wmiScan.cancelRequested=true;d.tick(1030);
     assert(d._wmiScan.attempted && d._wmiScan.completed && !d._wmiScan.submitted);
     assert(!d._wmiScan.txOwned && d._wmi.credits.outstanding==0 && d.scans==0);
-    assert(d._wmiLive.active && d.resets==0);d.releaseWMIRuntime();
+    assert(d._wmiLive.active && d.resets==0);
+    assert(!strcmp(Ath10k::wmiScanCoverageStatus(d._wmiScan),"cancelled"));d.releaseWMIRuntime();
+}
+static void scanCoverageAccountingTests(){
+    using namespace Ath10k;
+    RegulatoryPolicy policy;policy.country=regulatoryCountry("US");
+    assert(!configureRegulatory(policy,0x64,2412,2472,5180,5825));
+    for(bool fast:{false,true})for(UInt32 band:{0u,2u,5u})for(bool active:{false,true}){
+        const UInt64 mask=regulatoryScanMaskForModeBand(&policy,fast,band,active);
+        assert(wmiScanMaskCount(mask)==regulatoryScanCountForModeBand(&policy,fast,band,active));
+        for(UInt32 i=0;i<kWMIScanChannelCount;++i){
+            const bool included=(mask&(1ULL<<i))!=0;
+            assert(included==regulatoryScanChannelForModeBand(&policy,wmiScanChannel(i),fast,band,active));
+        }
+    }
+    const UInt64 full=regulatoryScanMaskForModeBand(&policy,false,0,false);
+    const UInt64 quick=regulatoryScanMaskForModeBand(&policy,true,0,false);
+    const UInt64 quick2=regulatoryScanMaskForModeBand(&policy,true,2,false);
+    const UInt64 quick5=regulatoryScanMaskForModeBand(&policy,true,5,false);
+    assert(full && quick && quick2 && quick5);
+    assert((quick2&quick5)==0 && (quick2|quick5)==quick);
+    assert((quick&~full)==0);
+    assert(wmiScanMaskCount(full)==regulatoryScanCount(&policy));
+    assert(wmiScanCoveragePercent(0,~0ULL)==0 && !wmiScanCoverageComplete(0,~0ULL));
+    const UInt64 firstTwo=(1ULL<<0)|(1ULL<<1);
+    assert(wmiScanVisitedPlannedCount(firstTwo,(1ULL<<0)|(1ULL<<7))==1);
+    assert(wmiScanCoveragePercent(firstTwo,1ULL)==50);
+    assert(!wmiScanCoverageComplete(firstTwo,1ULL));
+    assert(wmiScanCoverageComplete(firstTwo,firstTwo|(1ULL<<20)));
+    assert(wmiScanCoveragePercent(firstTwo,firstTwo|(1ULL<<20))==100);
+
+    WMIScanState state{};
+    assert(!strcmp(wmiScanCoverageStatus(state),"not-started"));
+    state.attempted=true;state.plannedMask=firstTwo;
+    assert(!strcmp(wmiScanCoverageStatus(state),"pending"));
+    state.submitted=true;
+    assert(!strcmp(wmiScanCoverageStatus(state),"in-progress"));
+    state.visitedMask=1ULL;
+    state.completed=true;
+    assert(!strcmp(wmiScanCoverageStatus(state),"partial"));
+    state.visitedMask=firstTwo;
+    assert(!strcmp(wmiScanCoverageStatus(state),"complete"));
+    state.failed=true;
+    assert(!strcmp(wmiScanCoverageStatus(state),"failed"));
+    state.failed=false;state.cancelRequested=true;
+    assert(!strcmp(wmiScanCoverageStatus(state),"cancelled"));
+    state={};state.attempted=true;state.completed=true;state.failed=true;
+    assert(!strcmp(wmiScanCoverageStatus(state),"no-legal-channels"));
+    state={};state.attempted=true;state.completed=true;state.cancelRequested=true;
+    assert(!strcmp(wmiScanCoverageStatus(state),"cancelled"));
 }
 int main() {
+    scanCoverageAccountingTests();
     cancelRingValidation();
     stopOwnershipOrderTests();
     releasedStopOwnershipTests();
@@ -299,21 +380,29 @@ int main() {
     cancellationTimeoutTests();
     recoverableScanFailureTests();
     cancelBeforeSubmitTests();
+    quickRegulatoryWorkerTests();
     reusableScanTests();
     {
         // The first boot scan is fast: 22 connectable (non-DFS) channels at 200 ms.
         ScanDriver fast(true);fast.launch();fast.deliver(2,scanPacket(1));fast.tick(1040);
         fast.deliver(2,scanPacket(2));fast.tick(1050);
         assert(fast._wmiScan.completed && fast.scans==1 && fast._wmiLive.active);
+        assert(Ath10k::wmiScanMaskCount(fast._wmiScan.plannedMask)==22);
+        assert(Ath10k::wmiScanCoveragePercent(fast._wmiScan.plannedMask,fast._wmiScan.visitedMask)==0);
+        assert(!strcmp(Ath10k::wmiScanCoverageStatus(fast._wmiScan),"partial"));
         fast.releaseWMIRuntime();
     }
     ScanDriver d;d.launch();d.deliver(2,scanPacket(1));d.tick(1040);
     assert(d._wmiScan.started && d._wmiScan.creditReturned && !d._wmiScan.completed);
     d.deliver(2,scanPacket(8));d.tick(1050);
+    assert(Ath10k::wmiScanVisitedPlannedCount(d._wmiScan.plannedMask,d._wmiScan.visitedMask)==1);
     d.deliver(2,mgmtPacket());d.tick(1060);assert(d._wmiScan.mgmtCount==1 && d._wmiScan.mgmtBytes==24);
     d.deliver(2,scanPacket(256));d.tick(1070);
     d.deliver(2,scanPacket(2));d.tick(1080);
     assert(d._wmiScan.completed && d._wmiLive.active && d._wmiScan.eventCount==4);
+    assert(Ath10k::wmiScanMaskCount(d._wmiScan.plannedMask)==38);
+    assert(Ath10k::wmiScanCoveragePercent(d._wmiScan.plannedMask,d._wmiScan.visitedMask)==2);
+    assert(!strcmp(Ath10k::wmiScanCoverageStatus(d._wmiScan),"partial"));
     for(unsigned i=0;i<380;++i)d.tick(1090+i*10);
     assert(d.scans==1 && d._wmi.credits.available==2);d.releaseWMIRuntime();assert(!d._wmiScan.txOwned);
     ScanDriver late;late.scanCredit=false;late.launch();late.deliver(2,scanPacket(1));late.tick(1040);
@@ -442,8 +531,10 @@ int main() {
     for(UInt32 i=0;i<9;++i)assert(Ath10k::wmiReadLE32(frame+120+4*i)>=5180);
     assert(Ath10k::buildWMIScan(frame,sizeof(frame),2,Ath10k::kWMIScanId,false,nullptr,true) && Ath10k::wmiReadLE32(frame+80)==22);
     // Connected quick scan is active and non-DFS; DFS/full scans remain passive.
-    assert(Ath10k::buildWMIScan(frame,sizeof(frame),2,Ath10k::kWMIScanId,true,nullptr,true,0,true));
-    assert(Ath10k::wmiReadLE32(frame+80)==22);
+    assert(!Ath10k::buildWMIScan(frame,sizeof(frame),2,Ath10k::kWMIScanId,true,nullptr,true,0,true));
+    Ath10k::RegulatoryPolicy world;
+    assert(Ath10k::buildWMIScan(frame,sizeof(frame),2,Ath10k::kWMIScanId,true,&world,true,0,true));
+    assert(Ath10k::wmiReadLE32(frame+80)==11); // world: 1–11 only, NO-IR elsewhere
     assert(Ath10k::wmiReadLE32(frame+16+4*6)==150);  // active dwell
     assert(Ath10k::wmiReadLE32(frame+16+4*14)==0x30); // no PASSIVE flag
     assert(Ath10k::wmiReadLE32(frame+96)==3);         // probe count

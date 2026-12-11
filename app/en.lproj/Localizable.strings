@@ -232,3 +232,6 @@
 "Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password." = "Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password.";
 
 "Security confirmation needed" = "Security confirmation needed";
+
+"Wi-Fi unavailable" = "Wi-Fi unavailable";
+"Enable Wi-Fi and the network interface before scanning or connecting." = "Enable Wi-Fi and the network interface before scanning or connecting.";
