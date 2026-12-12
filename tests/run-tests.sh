@@ -36,6 +36,9 @@ python3 tests/extract-production.py "$test_tmp_dir/driver_methods.inc"
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
     tests/test_app_wire.cpp -o "$test_tmp_dir/app-wire"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/app-wire"
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    tests/test_traffic_rate.cpp -o "$test_tmp_dir/traffic-rate"
+ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 "$test_tmp_dir/traffic-rate"
 if [ "$(uname -s)" = Darwin ]; then
     xcrun clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror \
         tests/test_app_ssid.mm -framework Foundation -framework Security -o "$test_tmp_dir/app-ssid"

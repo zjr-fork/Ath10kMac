@@ -42,5 +42,9 @@ inline bool stationDFS(const AthControl::Response &info){
 inline bool scanFailed(const AthControl::Response &info){
  return info.version==AthControl::version && info.length>=112 && info.length<=sizeof(info.data) && (readLE32(info.data+108)&3u)==3u;
 }
+// A cancelled terminal scan may be transport-successful but has partial BSS data.
+inline bool scanCancelled(const AthControl::Response &info){
+ return info.version==AthControl::version && info.length>=112 && info.length<=sizeof(info.data) && (readLE32(info.data+108)&5u)==5u;
+}
 inline bool channelSupported(uint8_t channel,bool dfs){return dfs || !(channel>=52 && channel<=144);}
 }

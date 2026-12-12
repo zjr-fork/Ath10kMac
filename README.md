@@ -4,7 +4,7 @@
 
 ## 中文
 
-当前候选版：**BootFix-B.3a.1**（1.0.0 / ABI 1），修订 PM 诊断记录保留策略。见 [BOOTFIX-B.3a.1.md](BOOTFIX-B.3a.1.md)。B.3a 已在 QCA9377 真机构建、启动并取得 PM 观察器记录，但实际 PM 注册和睡眠转换仍未证实；B.3a.1 待真机验证。
+当前候选版：**V8.1 App / V7 Kext BootFix-B.3b**（1.0.0 / ABI 1）。V8 仅修改 App、测试和文档；内核保持 V7。V7 真机已验证三种扫描模式、接口启停、手动重连及两轮睡眠后联网恢复；V8 App 已在真机部署，V8.1 网速修复待原生验收。详见 [V8 功能更新与验收](REVIEW_V8_APP.md)。不再安排性能测试。
 
 ### 概述
 
@@ -87,7 +87,9 @@ sha256:    cb4aa4796ed742722925d82eab92a85d9c400dda05e6f878b492264454b1b81d
 
 Ath10kMac 负责网卡与 Wi-Fi 连接。macOS 通过一个以太网风格的网络接口看到该连接；驱动不会为该网卡添加 macOS 常规的 Wi-Fi 控制界面。
 
-使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。点击菜单栏 Wi-Fi 图标打开面板时会自动扫描附近网络；打开 Wi-Fi 设置窗口不会再次触发扫描，只显示最近一次扫描结果，可点“扫描”手动刷新。连接状态下自动扫描覆盖 2.4G + 5G 的非 DFS 快速信道集合，并使用主动 Probe Request；手动扫描覆盖监管允许的全部信道，且对 DFS 保持被动扫描。扫描国家码取自 macOS 当前区域设置（`NSLocale`），由 App 随扫描请求传给驱动，不使用写死的国家码；如果系统区域设置与实际所在国家不一致，请先在“系统设置 → 通用 → 语言与地区”中修正。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络。登录时启动可在 Wi-Fi 设置窗口中勾选 `Launch at Login`；该功能需要 macOS 13 或更高版本。状态菜单中的附近网络最多显示信号最强的 10 条；已保存网络只在当前扫描范围内显示，密码和优先顺序仍会保留。未连接且不处于扫描/连接过程时，菜单栏显示感叹号 Wi-Fi。
+使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。点击菜单栏 Wi-Fi 图标打开面板时会自动扫描附近网络；打开 Wi-Fi 设置窗口不会再次触发扫描，只显示最近一次扫描结果，可点“扫描”手动刷新。连接状态下自动扫描覆盖 2.4G + 5G 的非 DFS 快速信道集合，主动探测受监管条件限制，不满足时回退为被动扫描；手动扫描覆盖监管允许的全部信道，且对 DFS 保持被动扫描。扫描国家码取自 macOS 当前区域设置（`NSLocale`），由 App 随扫描请求传给驱动，不使用写死的国家码；如果系统区域设置与实际所在国家不一致，请先在“系统设置 → 通用 → 语言与地区”中修正。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络。登录时启动可在 Wi-Fi 设置窗口中勾选 `Launch at Login`；该功能需要 macOS 13 或更高版本。状态菜单中的附近网络最多显示信号最强的 10 条；已保存网络只在当前扫描范围内显示，密码和优先顺序仍会保留。未连接且不处于扫描/连接过程时，菜单栏显示感叹号 Wi-Fi。
+
+V8：附近网络、已保存网络与设置页列表不再附加加密类型名称（保留锁形图标、实际认证校验和安全诊断；同名冲突使用信道及 BSSID 尾部区分）。设置页的“在菜单栏显示 Wi-Fi 实时下行速度”默认关闭、重启后保留偏好。V8.2 开启时仅在 Wi-Fi 图标右侧单行显示 `↓ 1.2 MB/s`，只读取 Ath10k RX 累计字节数，不显示或采样上传速度，也不生成额外网络流量；最小单位为 `KB/s`，空闲时显示 `0.0 KB/s`，不会降级为单独的 `B/s`。断开、重启或无有效样本显示 `—`。扫描进行中可点击“取消”，等待驱动确认结束，不使用部分扫描结果自动连接。
 
 ### 应用多语言支持
 
@@ -248,7 +250,7 @@ MacKernelSDK 以 Git 子模块形式包含，并保留其上游项目提供的�
 
 ## English
 
-Current candidate: **BootFix-B.3a.1** (1.0.0 / ABI 1), PM diagnostic retention only. See [BOOTFIX-B.3a.1.md](BOOTFIX-B.3a.1.md). B.3a built and booted on QCA9377 and produced observer records; actual PM registration and sleep transitions remain unverified. B.3a.1 hardware validation is pending.
+Current candidate: **V8.1 App / V7 Kext BootFix-B.3b** (1.0.0 / ABI 1). V8 changes the App, tests and documentation only. V7 hardware evidence covers three scan modes, interface down/up, manual reconnect and two post-sleep network recoveries; V8 App was deployed; native acceptance of the V8.1 speed fix remains pending. See [V8 functional update](REVIEW_V8_APP.md). No further performance benchmarks are planned.
 
 ### Overview
 
@@ -331,7 +333,9 @@ Not validated: other board entries such as QCA6174 hw3.2 + subsystem `1028:0310`
 
 Ath10kMac handles the card and the Wi-Fi connection. macOS sees that connection as an Ethernet-style network interface; the driver does not add macOS's usual Wi-Fi control interface for the card.
 
-Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Clicking the menu bar Wi-Fi icon and opening its panel starts a nearby-network scan; opening the Wi-Fi settings window does not trigger another scan and shows the latest results, with a Scan button for a manual refresh. While connected, the automatic scan covers the fast non-DFS channel set across both 2.4 and 5 GHz using active Probe Requests; a manual scan covers every channel allowed by the regulatory policy and remains passive on DFS. The scan country code is read from the current macOS region (`NSLocale`) and sent with each scan request; no country code is hardcoded. If the region does not match your actual location, correct it in System Settings → General → Language & Region. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Launch at Login can be enabled with the `Launch at Login` checkbox in the Wi-Fi settings window; it requires macOS 13 or later. The status menu shows at most the 10 strongest nearby networks; saved networks appear only while in range, while their passwords and priority are retained. The menu bar shows the exclamation-mark Wi-Fi icon when not connected and not actively scanning or connecting.
+Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Clicking the menu bar Wi-Fi icon and opening its panel starts a nearby-network scan; opening the Wi-Fi settings window does not trigger another scan and shows the latest results, with a Scan button for a manual refresh. While connected, the automatic scan covers the fast non-DFS channel set across both 2.4 and 5 GHz; active probing is subject to regulatory constraints and falls back to passive scanning; a manual scan covers every channel allowed by the regulatory policy and remains passive on DFS. The scan country code is read from the current macOS region (`NSLocale`) and sent with each scan request; no country code is hardcoded. If the region does not match your actual location, correct it in System Settings → General → Language & Region. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Launch at Login can be enabled with the `Launch at Login` checkbox in the Wi-Fi settings window; it requires macOS 13 or later. The status menu shows at most the 10 strongest nearby networks; saved networks appear only while in range, while their passwords and priority are retained. The menu bar shows the exclamation-mark Wi-Fi icon when not connected and not actively scanning or connecting.
+
+V8 removes encryption-type suffixes from the nearby, saved and settings network lists; lock icons, authentication checks and security diagnostics remain. Duplicate SSIDs are distinguished by channel and BSSID suffix. The Wi-Fi settings checkbox **Show Wi-Fi download speed in menu bar** is off by default and persists. In V8.2, when enabled, it displays only `↓ 1.2 MB/s` beside the Wi-Fi icon; upload speed is not displayed or sampled. The value is derived from Ath10k RX byte counters about once per second without generating traffic. The minimum unit is `KB/s` (including idle `0.0 KB/s`); larger values use `MB/s` or `GB/s`. Disconnected or invalid samples show `—`. An active App scan can be cancelled; the App waits for the driver terminal result and never auto-connects using cancelled scan results.
 
 ### App Localization
 

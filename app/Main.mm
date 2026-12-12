@@ -6,13 +6,45 @@
 #import <Security/Security.h>
 #import <ServiceManagement/ServiceManagement.h>
 #include <unistd.h>
+#include <algorithm>
 #include "../src/shared/Ath10kControl.hpp"
 #include "../src/shared/Ath10kSupplicant.hpp"
 #include "Ath10kAppWire.hpp"
+#include "Ath10kTrafficRate.hpp"
 #import "Ath10kSSID.h"
 // UI strings resolve from en.lproj/zh-Hans.lproj using the system language.
 static NSString *L(NSString *key){return NSLocalizedString(key,nil);}
 static NSString *ErrorText(const char *error){if(!error||!*error)return nil;NSString *key=[NSString stringWithUTF8String:error];return key.length?L(key):nil;}
+static NSString *const kShowTrafficRate=@"Ath10kShowTrafficRate";
+static BOOL ReadTrafficCounter(io_service_t service,CFStringRef key,uint64_t *value){
+ CFTypeRef raw=IORegistryEntryCreateCFProperty(service,key,kCFAllocatorDefault,0);
+ if(!raw)return NO;
+ int64_t number=0;
+ BOOL ok=CFGetTypeID(raw)==CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)raw,kCFNumberSInt64Type,&number) && number>=0;
+ CFRelease(raw);if(ok)*value=(uint64_t)number;return ok;
+}
+static NSString *DownloadRateText(double bytes){
+ // Keep KB/s as the minimum unit; never show the less useful B/s form.
+ if(bytes>=1000000000.0)return [NSString stringWithFormat:@"%.1f GB/s",bytes/1000000000.0];
+ if(bytes>=1000000.0)return [NSString stringWithFormat:@"%.1f MB/s",bytes/1000000.0];
+ return [NSString stringWithFormat:@"%.1f KB/s",bytes/1000.0];
+}
+// One compact line beside the Wi-Fi icon keeps the menu bar uncluttered.
+// The native status button retains its menu, hit testing and template tint.
+static NSImage *TrafficStatusImage(NSImage *wifi,NSString *down){
+ NSFont *font=[NSFont monospacedDigitSystemFontOfSize:9 weight:NSFontWeightRegular];
+ NSDictionary *attrs=@{NSFontAttributeName:font,NSForegroundColorAttributeName:NSColor.blackColor};
+ NSString *text=[@"↓ " stringByAppendingString:down];
+ CGFloat textWidth=std::ceil(std::max([@"↓ 999.9 GB/s" sizeWithAttributes:attrs].width,[text sizeWithAttributes:attrs].width));
+ const CGFloat iconWidth=17,gap=4,height=18;
+ NSImage *image=[NSImage imageWithSize:NSMakeSize(iconWidth+gap+textWidth,height) flipped:NO drawingHandler:^BOOL(NSRect rect){
+  (void)rect;
+  if(wifi){CGFloat w=wifi.size.width,h=wifi.size.height;if(w>0&&h>0){CGFloat scale=std::min(iconWidth/w,16.0/h);w*=scale;h*=scale;[wifi drawInRect:NSMakeRect((iconWidth-w)/2,(height-h)/2,w,h)];}}
+  [text drawAtPoint:NSMakePoint(iconWidth+gap,2.0) withAttributes:attrs];
+  return YES;
+ }];
+ [image setTemplate:YES];return image;
+}
 static const CGFloat kPanelWidth=450.0;
 static const CGFloat kPanelMargin=16.0;
 static const CGFloat kCardInset=14.0;
@@ -180,7 +212,12 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  NSPopUpButton *_networks;
  NSSecureTextField *_password;
  NSTextField *_status,*_statusHeading;
- NSButton *_connect,*_disconnect,*_refresh,*_remember,*_copyNetworkDetails,*_launchAtLogin;
+ NSButton *_connect,*_disconnect,*_refresh,*_remember,*_copyNetworkDetails,*_launchAtLogin,*_showTrafficRate;
+ AthApp::TrafficRate _trafficRate;
+ NSTimeInterval _lastTrafficSampleAt;
+ BOOL _trafficRateAvailable,_trafficLinkUp,_scanCancelRequested;
+ uint64_t _trafficServiceID;
+ unsigned _trafficReadError;
  NSProgressIndicator *_networkScanSpinner;
  NSMutableArray<NSData *> *_rows;
  NSTimer *_timer;
@@ -207,6 +244,9 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 -(void)updateMenuProgress:(NSString *)text;
 -(void)rebuildStatusMenu;
 -(void)updateStatusIcon;
+-(void)resetTrafficRate;
+-(void)sampleTrafficRateForStatus:(const AthControl::Response &)status;
+-(void)toggleTrafficRate:(id)sender;
 -(void)updateScanSpinner;
 -(void)clearRekeyState;
 -(kern_return_t)openDriver;
@@ -223,6 +263,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 -(BOOL)selectNetworkForSSID:(NSData *)ssid security:(AthApp::NetworkSecurity)security;
 -(void)selectNetworkData:(NSData *)data;
 -(void)copySelectedNetworkDetails:(id)sender;
+-(NSString *)networkDisplayName:(NSData *)data;
 @end
 @implementation Controller
 -(void)clearRekeyState {
@@ -237,6 +278,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 }
 -(void)fail:(NSString *)message {
  _statusHeading.stringValue=L(@"Connection failed");_status.stringValue=message;_failed=YES;_pendingLength=0;
+ _scanInProgress=NO;_scanCancelRequested=NO;_waitingForInitialScan=NO;_refresh.title=L(@"Scan again");[self updateScanSpinner];[self resetTrafficRate];
  BOOL resetDriver=_session;
  if(resetDriver){
   AthControl::Response status{};
@@ -271,7 +313,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  NSMutableDictionary *query=[[self keychainQueryForSSID:ssid] mutableCopy];
  query[(__bridge id)kSecReturnData]=@YES;query[(__bridge id)kSecMatchLimit]=(__bridge id)kSecMatchLimitOne;
  CFTypeRef result=nullptr;OSStatus status=SecItemCopyMatching((__bridge CFDictionaryRef)query,&result);
- if(status!=errSecSuccess||!result)return nil;
+ if(status!=errSecSuccess||!result){if(result)CFRelease(result);NSLog(@"Ath10kConnectivity: [connection] keychain-read status=%d",(int)status);return nil;}
  NSData *data=CFBridgingRelease(result);return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 -(BOOL)savePassword:(NSString *)password forSSID:(NSData *)ssid {
@@ -279,12 +321,14 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  NSDictionary *query=[self keychainQueryForSSID:ssid];
  NSDictionary *values=@{(__bridge id)kSecValueData:data};
  OSStatus status=SecItemUpdate((__bridge CFDictionaryRef)query,(__bridge CFDictionaryRef)values);
- if(status==errSecItemNotFound){NSMutableDictionary *item=[query mutableCopy];[item addEntriesFromDictionary:values];item[(__bridge id)kSecAttrAccessible]=(__bridge id)kSecAttrAccessibleWhenUnlocked;status=SecItemAdd((__bridge CFDictionaryRef)item,nullptr);}
+ NSLog(@"Ath10kConnectivity: [connection] keychain-update status=%d",(int)status);
+ if(status==errSecItemNotFound){NSMutableDictionary *item=[query mutableCopy];[item addEntriesFromDictionary:values];item[(__bridge id)kSecAttrAccessible]=(__bridge id)kSecAttrAccessibleWhenUnlocked;status=SecItemAdd((__bridge CFDictionaryRef)item,nullptr);NSLog(@"Ath10kConnectivity: [connection] keychain-add status=%d",(int)status);}
  return status==errSecSuccess;
 }
 -(OSStatus)deleteSavedPasswordForSSID:(NSData *)ssid {
  if(!ssid.length)return errSecParam;
- return SecItemDelete((__bridge CFDictionaryRef)[self keychainQueryForSSID:ssid]);
+ OSStatus status=SecItemDelete((__bridge CFDictionaryRef)[self keychainQueryForSSID:ssid]);
+ NSLog(@"Ath10kConnectivity: [connection] keychain-delete status=%d",(int)status);return status;
 }
 -(NSArray<NSDictionary *> *)savedProfiles {
  NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
@@ -355,13 +399,18 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  if(_driver)return KERN_SUCCESS;
  io_service_t service=IOServiceGetMatchingService(kIOMasterPortDefault,IOServiceMatching("Ath10kPCIDevice"));
  if(!service)return kIOReturnNotFound;
- kern_return_t result=IOServiceOpen(service,mach_task_self(),AthControl::clientType,&_driver);IOObjectRelease(service);return result;
+ _trafficServiceID=0;[self resetTrafficRate];_trafficReadError=0;
+ kern_return_t result=IOServiceOpen(service,mach_task_self(),AthControl::clientType,&_driver);
+ // Capture the exact device matched for this open, not the UserClient or a BSD name.
+ if(!result){kern_return_t idResult=IORegistryEntryGetRegistryEntryID(service,&_trafficServiceID);if(idResult){_trafficServiceID=0;NSLog(@"Ath10kConnectivity: [traffic] device-id result=0x%x",(unsigned)idResult);}}
+ IOObjectRelease(service);return result;
 }
 -(void)beginRecoveryWithHeading:(NSString *)heading message:(NSString *)message {
  NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+ [self resetTrafficRate];
  _wakeRecoveryPending=YES;_wakeRestartIssued=NO;_wakeRestartAttempts=0;
  _wakeFreshScan=NO;_wakeScanIssued=NO;_wakeDisconnectIssued=NO;_wakeScanAttempts=0;_wakeDisconnectAttempts=0;_wakeDeadline=now+120.0;_wakeNextCheckAt=now;
- _failed=NO;_scanInProgress=NO;_waitingForInitialScan=NO;
+ _failed=NO;_scanInProgress=NO;_scanCancelRequested=NO;_waitingForInitialScan=NO;
  _connect.enabled=YES;_networks.enabled=YES;_password.enabled=YES;_refresh.enabled=YES;
  _statusHeading.stringValue=heading;_status.stringValue=message;
  [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
@@ -369,6 +418,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 -(void)requestSafeAdapterRestartAt:(NSTimeInterval)now {
  AthControl::Request restart{};
  kern_return_t result=[self call:AthControl::Restart request:&restart response:nullptr];
+ NSLog(@"Ath10kConnectivity: [connection] restart-request result=0x%x",(unsigned)result);
  if(result){
   if(result==kIOReturnNotAttached&&_driver){IOServiceClose(_driver);_driver=0;}
   ++_wakeRestartAttempts;_wakeNextCheckAt=now+1.0;
@@ -537,12 +587,53 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 -(void)updateScanSpinner {
  if(!_networkScanSpinner)return;
  if(_scanInProgress){
+  _refresh.title=_scanCancelRequested?L(@"Stopping…"):L(@"Cancel");
+  _refresh.enabled=!_scanCancelRequested;
   _networkScanSpinner.hidden=NO;
   [_networkScanSpinner startAnimation:nil];
  }else{
   [_networkScanSpinner stopAnimation:nil];
   _networkScanSpinner.hidden=YES;
  }
+}
+-(void)resetTrafficRate {
+ _trafficRate.reset();_lastTrafficSampleAt=0;_trafficRateAvailable=NO;_trafficLinkUp=NO;
+}
+-(void)sampleTrafficRateForStatus:(const AthControl::Response &)status {
+ // Driver Status is authoritative, even if App session/menu state lags.
+ if(_showTrafficRate.state!=NSControlStateValueOn||!_driver||_disconnecting||_wakeRecoveryPending||
+    !(status.flags&1u)||!(status.flags&4u)||!(status.flags&1024u)){
+  [self resetTrafficRate];return;
+ }
+ _trafficLinkUp=YES;
+ NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+ if(_lastTrafficSampleAt && now-_lastTrafficSampleAt<1.0)return;
+ _lastTrafficSampleAt=now;
+ uint64_t gen=_trafficServiceID,rx=0;
+ // Reacquire the exact opened device by registry ID each sample. No stale
+ // service reference is held across stop/rematch, and no other NIC is read.
+ io_service_t service=gen?IOServiceGetMatchingService(kIOMasterPortDefault,IORegistryEntryIDMatching(gen)):0;
+ unsigned error=0;
+ if(!service)error=1;
+ else {
+  uint64_t actual=0;
+  if(IORegistryEntryGetRegistryEntryID(service,&actual)!=KERN_SUCCESS||actual!=gen)error=2;
+  else if(!ReadTrafficCounter(service,CFSTR("Ath10kDataRxBytes"),&rx))error=3;
+  IOObjectRelease(service);
+ }
+ if(error){
+  if(error!=_trafficReadError)NSLog(@"Ath10kConnectivity: [traffic] counter-read-failed reason=%u",error);
+  _trafficReadError=error;_trafficRate.reset();_trafficRateAvailable=NO;return;
+ }
+ if(_trafficReadError){NSLog(@"Ath10kConnectivity: [traffic] counter-read-recovered");_trafficReadError=0;}
+ const BOOL wasAvailable=_trafficRateAvailable;
+ _trafficRateAvailable=_trafficRate.sample(gen,rx,now);
+ if(_trafficRateAvailable&&!wasAvailable)NSLog(@"Ath10kConnectivity: [traffic] sample-ready");
+}
+-(void)toggleTrafficRate:(id)sender {
+ (void)sender;
+ [NSUserDefaults.standardUserDefaults setBool:(_showTrafficRate.state==NSControlStateValueOn) forKey:kShowTrafficRate];
+ [self resetTrafficRate];[self updateStatusIcon];
 }
 -(void)updateStatusIcon {
  if(!_statusItem.button)return;
@@ -565,7 +656,19 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   value=SignalStrengthValue(_signalDbm);
  }
  NSImage *image=WiFiStateImage(symbol,value,14);
- _statusItem.button.image=image;
+ BOOL show=_showTrafficRate.state==NSControlStateValueOn;
+ // Rendering never invalidates the baseline based on the App's session state.
+ // Only the sampler and explicit connection/recovery transitions reset it.
+ BOOL valid=_trafficLinkUp&&_trafficRateAvailable&&!_failed&&!_wakeRecoveryPending&&_driver;
+ NSString *down=valid?DownloadRateText(_trafficRate.down):@"—";
+ NSStatusBarButton *button=_statusItem.button;
+ NSImage *display=show?TrafficStatusImage(image,down):image;
+ button.title=@"";
+ button.imagePosition=NSImageOnly;
+ button.imageScaling=NSImageScaleNone;
+ _statusItem.length=show?display.size.width+8:NSSquareStatusItemLength;
+ button.image=display;
+ button.toolTip=show?[NSString stringWithFormat:L(@"Download: %@"),down]:L(@"Ath10k Wi-Fi");
 }
 -(void)updateMenuProgress:(NSString *)text {
  (void)text;
@@ -578,6 +681,17 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 -(void)menuWillOpen:(NSMenu *)menu {
  if(menu!=_statusMenu)return;
  [self autoScanForPanel];
+}
+-(NSString *)networkDisplayName:(NSData *)data {
+ const uint8_t *b=static_cast<const uint8_t *>(data.bytes);AthApp::BSSView view;
+ if(!view.parse(b,data.length))return L(@"Hidden network");
+ NSData *ssid=[self ssidForRow:b];NSString *name=SSIDDisplay(ssid)?:L(@"Hidden network");
+ NSUInteger matches=0;
+ for(NSData *row in _rows)if([[self ssidForRow:(const uint8_t *)row.bytes] isEqualToData:ssid])++matches;
+ if(matches<2)return name;
+ // Preserve distinct authentication rows without printing encryption names.
+ NSString *suffix=[NSString stringWithFormat:@" · %u / %02X:%02X:%02X",(unsigned)b[40],(unsigned)b[5],(unsigned)b[6],(unsigned)b[7]];
+ return [TruncateMenuTextToWidth(name,110.0) stringByAppendingString:suffix];
 }
 -(void)rebuildStatusMenu {
  if(!_statusItem)return;
@@ -596,9 +710,9 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
    const auto security=[self savedSecurity:ssid];NSInteger row=[self rowIndexForSSID:ssid security:security];
    BOOL matching=AthApp::usableSecurity(security)&&row!=NSNotFound;
    BOOL profileConnected=matching&&_menuShowsConnected&&[_connectedSSID isEqualToData:ssid]&&_connectedSecurity==security;
-   double signal=0;NSString *securityName=L(@"Security confirmation needed");
-   if(matching){NSData *data=_rows[(NSUInteger)row];const uint8_t *b=(const uint8_t *)data.bytes;AthApp::BSSView view;view.parse(b,data.length);signal=SignalStrengthValue((int32_t)view.snr-95);securityName=[self securityForRow:b length:data.length];}
-   NSString *profileTitle=[NSString stringWithFormat:@"%@ · %@",SSIDDisplay(ssid),securityName];
+   double signal=0;
+   if(matching){NSData *data=_rows[(NSUInteger)row];const uint8_t *b=(const uint8_t *)data.bytes;AthApp::BSSView view;view.parse(b,data.length);signal=SignalStrengthValue((int32_t)view.snr-95);}
+   NSString *profileTitle=matching?[self networkDisplayName:_rows[(NSUInteger)row]]:SSIDDisplay(ssid);
    NSMenuItem *profile=[[NSMenuItem alloc] initWithTitle:TruncateMenuText(profileTitle) action:nil keyEquivalent:@""];profile.view=[[WiFiMenuRowView alloc] initWithName:TruncateMenuTextToWidth(profileTitle,220.0) signal:signal connected:profileConnected accessory:1 width:300];
    NSMenu *actions=[[NSMenu alloc] initWithTitle:SSIDDisplay(ssid)];NSMenuItem *connect=[[NSMenuItem alloc] initWithTitle:L(@"Connect") action:@selector(connectSavedNetwork:) keyEquivalent:@""];connect.target=self;connect.representedObject=@{@"ssid":ssid,@"security":@((NSUInteger)security)};connect.enabled=matching;[actions addItem:connect];
    NSMenuItem *preferred=[[NSMenuItem alloc] initWithTitle:L(@"Make Preferred") action:@selector(makePreferredNetwork:) keyEquivalent:@""];preferred.target=self;preferred.representedObject=ssid;preferred.state=[profiles.firstObject isEqualToData:ssid]?NSControlStateValueOn:NSControlStateValueOff;[actions addItem:preferred];
@@ -627,7 +741,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  for(NSUInteger i=0;i<_rows.count&&nearbyCount<10;++i){const uint8_t *b=static_cast<const uint8_t *>(_rows[i].bytes);NSData *ssid=[self ssidForRow:b];
   const auto security=AthApp::networkSecurity(b,_rows[i].length);
   if(ssid && [profiles containsObject:ssid] && AthApp::matchesSavedSecurity([self savedSecurity:ssid],security))continue;
-  NSString *title=[NSString stringWithFormat:@"%@ · %@",SSIDDisplay(ssid)?:L(@"Hidden network"),[self securityForRow:b length:_rows[i].length]];
+  NSString *title=[self networkDisplayName:_rows[i]];
   NSString *displayTitle=TruncateMenuTextToWidth(title,220.0);
   BOOL checked=_menuShowsConnected&&[_connectedSSID isEqualToData:ssid]&&_connectedSecurity==security;
   AthApp::BSSView view;view.parse(b,_rows[i].length);uint32_t snr=view.snr;
@@ -722,6 +836,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 }
 -(void)applicationDidFinishLaunching:(NSNotification *)note {
  (void)note;_rows=[NSMutableArray array];_signalDbm=INT32_MIN;
+ NSLog(@"Ath10kConnectivity: [connection] app-build=%@",NSBundle.mainBundle.infoDictionary[@"Ath10kAppBuildTag"]?:@"unknown");
  NSFont *titleFont=[NSFont boldSystemFontOfSize:22];
  NSFont *subtitleFont=[NSFont systemFontOfSize:11];
  NSFont *footFont=[NSFont systemFontOfSize:11];
@@ -732,6 +847,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  const CGFloat networkHeight=210.0;
  const CGFloat statusHeight=100.0;
  const CGFloat launchHeight=22.0;
+ const CGFloat trafficHeight=22.0;
  // All horizontal metrics derive from kPanelWidth; only vertical spacing below is fixed.
  const CGFloat contentWidth=kPanelWidth-2*margin;
  const CGFloat cardWidth=contentWidth;
@@ -744,7 +860,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  CGFloat titleHeight=TextHeight(titleText,titleFont,contentWidth);
  CGFloat subtitleHeight=TextHeight(subtitleText,subtitleFont,contentWidth-4.0);
  CGFloat footHeight=TextHeight(footText,footFont,contentWidth);
- CGFloat contentHeight=margin+footHeight+10.0+launchHeight+10.0+statusHeight+10.0+networkHeight+10.0+subtitleHeight+6.0+titleHeight+margin;
+ CGFloat contentHeight=margin+footHeight+10.0+launchHeight+trafficHeight+10.0+statusHeight+10.0+networkHeight+10.0+subtitleHeight+6.0+titleHeight+margin;
  // Width is fixed; height follows the measured title/subtitle/footer layout.
  _window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,kPanelWidth,contentHeight) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
  [_window setReleasedWhenClosed:NO];
@@ -754,7 +870,8 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  NSView *v=_window.contentView;
  CGFloat footerY=margin;
  CGFloat launchY=footerY+footHeight+10.0;
- CGFloat statusY=launchY+launchHeight+10.0;
+ CGFloat trafficY=launchY+launchHeight;
+ CGFloat statusY=trafficY+trafficHeight+10.0;
  CGFloat networkY=statusY+statusHeight+10.0;
  CGFloat subtitleY=networkY+networkHeight+10.0;
  CGFloat titleY=subtitleY+subtitleHeight+6.0;
@@ -783,6 +900,10 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  if(@available(macOS 13.0,*))_launchAtLogin.state=[SMAppService.mainAppService status]==SMAppServiceStatusEnabled?NSControlStateValueOn:NSControlStateValueOff;
  else{_launchAtLogin.title=L(@"Launch at Login (macOS 13+)");_launchAtLogin.enabled=NO;}
  [v addSubview:_launchAtLogin];
+ _showTrafficRate=[NSButton checkboxWithTitle:L(@"Show Wi-Fi download speed in menu bar") target:self action:@selector(toggleTrafficRate:)];
+ _showTrafficRate.font=[NSFont systemFontOfSize:11];_showTrafficRate.frame=NSMakeRect(margin,trafficY,contentWidth,trafficHeight);
+ _showTrafficRate.state=[NSUserDefaults.standardUserDefaults boolForKey:kShowTrafficRate]?NSControlStateValueOn:NSControlStateValueOff;
+ [v addSubview:_showTrafficRate];
  NSBox *statusCard=[[NSBox alloc] initWithFrame:NSMakeRect(margin,statusY,cardWidth,statusHeight)];
  statusCard.boxType=NSBoxCustom;statusCard.borderType=NSLineBorder;statusCard.borderWidth=1;statusCard.cornerRadius=10;
  statusCard.borderColor=NSColor.separatorColor;statusCard.fillColor=NSColor.controlBackgroundColor;[v addSubview:statusCard];
@@ -821,7 +942,15 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
 }
 -(void)refresh:(id)sender {
  (void)sender;if(!_driver||_wakeRecoveryPending)return;
- if(_scanInProgress)return;
+ if(_scanInProgress){
+  if(_scanCancelRequested)return;
+  AthControl::Request stop{};stop.index=1;
+  kern_return_t result=[self call:AthControl::Scan request:&stop response:nullptr];
+  NSLog(@"Ath10kConnectivity: [scan] cancel-request result=0x%x",(unsigned)result);
+  if(result){_status.stringValue=[NSString stringWithFormat:L(@"Could not cancel scan (0x%x). Wait for it to finish."),(unsigned)result];}
+  else{_scanCancelRequested=YES;_status.stringValue=L(@"Waiting for the driver to finish cancelling the scan…");}
+  [self updateScanSpinner];[self updateMenuProgress:_status.stringValue];return;
+ }
  AthControl::Response st{};if([self call:AthControl::Status request:nullptr response:&st])return;
  if(!(st.flags&1024u)){_statusHeading.stringValue=L(@"Wi-Fi unavailable");_status.stringValue=L(@"Enable Wi-Fi and the network interface before scanning or connecting.");[self updateMenuProgress:_status.stringValue];return;}
  if(!(st.flags&2)){_waitingForInitialScan=YES;_scanStartedAt=NSProcessInfo.processInfo.systemUptime;_refresh.enabled=NO;_refresh.title=L(@"Waiting…");_statusHeading.stringValue=L(@"Preparing scan");_status.stringValue=L(@"Waiting for the driver's first scan to finish…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];return;}
@@ -829,7 +958,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  [self fillScanCountry:scan];
  kern_return_t result=[self call:AthControl::Scan request:&scan response:nullptr];
  if(result){_statusHeading.stringValue=L(@"Scan could not start");_status.stringValue=[NSString stringWithFormat:L(@"The driver could not start a scan (0x%x). Wait a moment and try again."),result];[self updateMenuProgress:_status.stringValue];return;}
- _scanInProgress=YES;_scanStartedAt=NSProcessInfo.processInfo.systemUptime;_lastPanelScanAt=_scanStartedAt;
+ _scanCancelRequested=NO;_scanInProgress=YES;_scanStartedAt=NSProcessInfo.processInfo.systemUptime;_lastPanelScanAt=_scanStartedAt;
  [_rows removeAllObjects];[_networks removeAllItems];[_networks addItemWithTitle:L(@"Choose a network…")];_password.stringValue=@"";_copyNetworkDetails.enabled=NO;
  _refresh.title=L(@"Scan");
  [self updateScanSpinner];[self rebuildStatusMenu];
@@ -854,7 +983,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  }
  _panelScanRetryAt=0;_panelScanRetries=0;
  if(result)return;
- _lastPanelScanAt=now;_scanInProgress=YES;_scanStartedAt=now;
+ _lastPanelScanAt=now;_scanCancelRequested=NO;_scanInProgress=YES;_scanStartedAt=now;
  _refresh.title=L(@"Scan");
  [self updateScanSpinner];[self updateStatusIcon];[self rebuildStatusMenu];
 }
@@ -906,13 +1035,21 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  AthControl::Response info{};
  const bool haveInfo=![self call:AthControl::Info request:nullptr response:&info];
  _stationDFS=haveInfo && AthApp::stationDFS(info);
- if(haveInfo && AthApp::scanFailed(info)){
+ const BOOL driverCancelled=haveInfo && AthApp::scanCancelled(info);
+ const BOOL failed=haveInfo && AthApp::scanFailed(info);
+ const BOOL cancelled=_scanCancelRequested||driverCancelled;
+ _scanCancelRequested=NO;
+ if(cancelled||failed){
   // A completed scan can now be a recoverable failure. Do not use partial
   // results for automatic connection or present them as a successful scan.
   [_rows removeAllObjects];[_networks removeAllItems];[_networks addItemWithTitle:L(@"Choose a network…")];_copyNetworkDetails.enabled=NO;
   _refresh.enabled=YES;_refresh.title=L(@"Scan again");
   _statusHeading.stringValue=(_session&&_menuShowsConnected&&!_disconnecting)?[NSString stringWithFormat:L(@"Connected to %@"),SSIDDisplay(_connectedSSID)?:L(@"Wi-Fi")]:L(@"Scan could not start");
-  _status.stringValue=L(@"The scan did not complete. Try Refresh List again.");
+  _status.stringValue=cancelled&&!failed?L(@"Scan cancelled. Scan again to find nearby networks."):L(@"The scan did not complete. Try Refresh List again.");
+  if(cancelled){
+   if(!failed&&!(_session&&_menuShowsConnected&&!_disconnecting))_statusHeading.stringValue=L(@"Scan cancelled");
+   NSLog(@"Ath10kConnectivity: [scan] cancel-terminal driver-cancelled=%u failed=%u",driverCancelled?1u:0u,failed?1u:0u);
+  }
   [self updateScanSpinner];[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];return;
  }
  // Group by raw SSID and authentication type; never merge open and protected rows.
@@ -935,12 +1072,10 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  NSData *previousSSID=[previousSelection isKindOfClass:NSData.class]?[self ssidForRow:(const uint8_t *)previousSelection.bytes]:nil;
  const auto previousSecurity=previousSSID?AthApp::networkSecurity((const uint8_t *)previousSelection.bytes,previousSelection.length):AthApp::Unknown;
  [_rows removeAllObjects];[_networks removeAllItems];[_networks addItemWithTitle:L(@"Choose a network…")];_copyNetworkDetails.enabled=NO;
- for(NSData *ssidKey in order){NSData *data=best[ssidKey];[_rows addObject:data];
+ for(NSData *ssidKey in order)[_rows addObject:best[ssidKey]];
+ for(NSData *data in _rows){
   const uint8_t *b=static_cast<const uint8_t *>(data.bytes);
-  NSString *ssid=SSIDDisplay([self ssidForRow:b]);
-  if(!ssid.length)ssid=L(@"Hidden or binary SSID");
-  NSString *securityName=[self securityForRow:b length:data.length];
-  NSString *displaySSID=[NSString stringWithFormat:@"%@ · %@",TruncateMenuTextToWidth(ssid,MAX(70.0,_networks.frame.size.width-200.0)),securityName];
+  NSString *displaySSID=TruncateMenuTextToWidth([self networkDisplayName:data],MAX(70.0,_networks.frame.size.width-55.0));
   [_networks addItemWithTitle:displaySSID];NSMenuItem *item=_networks.itemArray.lastObject;
   item.representedObject=data;
   item.attributedTitle=[self networkTitleForSSID:displaySSID needsPassword:b[1] width:MAX(220.0,_networks.frame.size.width-20.0)];
@@ -971,6 +1106,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
    if(!AthApp::channelSupported(b[40],_stationDFS)||(b[1]&&!b[41]))continue;
    if(b[1]){NSString *saved=[self savedPasswordForSSID:preferredSSID];if(!saved.length)continue;_password.stringValue=saved;}
    if(![self selectNetworkForSSID:preferredSSID security:savedSecurity])continue;
+   NSLog(@"Ath10kConnectivity: [connection] auto-reconnect-start");
    _autoConnectAttempted=YES;_statusHeading.stringValue=L(@"Reconnecting");_status.stringValue=[NSString stringWithFormat:L(@"Reconnecting to %@, your highest-priority available saved network…"),SSIDDisplay(preferredSSID)];[self updateMenuProgress:_status.stringValue];[self connect:nil];return;
   }
   if(nearby){_statusHeading.stringValue=L(@"Saved network needs attention");_status.stringValue=L(@"Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password.");}
@@ -1024,6 +1160,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  }
  AthControl::Request q{};q.length=8+b[0];memcpy(q.data,b,q.length);
  kern_return_t r=[self call:AthControl::Connect request:&q response:nullptr];
+ NSLog(@"Ath10kConnectivity: [connection] connect-request result=0x%x",(unsigned)r);
  if(r){
   _supplicant.reset();AthControl::Response detail{};
   kern_return_t query=[self call:AthControl::Status request:nullptr response:&detail];
@@ -1035,13 +1172,15 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   return;
  }
  _failed=NO;_keysSubmitted=NO;_m4Sent=NO;_authorized=NO;_pendingLength=0;[self clearRekeyState];
+ [self resetTrafficRate];
  _manualDisconnect=NO;_session=YES;_connectedSSID=_pendingSSID;_connectedSecurity=selectedSecurity;[self selectNetworkForSSID:_connectedSSID security:_connectedSecurity];_statusHeading.stringValue=L(@"Connecting");_status.stringValue=L(@"Associating with the selected network…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
 }
 -(void)disconnect:(id)sender {
  (void)sender;if(_wakeRecoveryPending||!_session||_disconnecting)return;
  kern_return_t r=[self call:AthControl::Disconnect request:nullptr response:nullptr];
+ NSLog(@"Ath10kConnectivity: [connection] disconnect-request result=0x%x",(unsigned)r);
  if(r){_status.stringValue=[NSString stringWithFormat:L(@"Could not start disconnecting (0x%x). Wait for the current connection to finish."),r];return;}
- _manualDisconnect=(_pendingSwitchSSID.length==0);_disconnecting=YES;_disconnect.enabled=NO;
+ _manualDisconnect=(_pendingSwitchSSID.length==0);_disconnecting=YES;_disconnect.enabled=NO;[self resetTrafficRate];
  _supplicant.reset();AthSecurity::wipe(_pending,sizeof(_pending));[self clearRekeyState];_pendingLength=0;_password.stringValue=@"";
  _statusHeading.stringValue=L(@"Disconnecting");_status.stringValue=L(@"Waiting for the device to confirm disconnection…");
  [self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];
@@ -1066,6 +1205,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   _waitingForDriver=NO;_connect.enabled=YES;_networks.enabled=YES;_password.enabled=YES;_remember.enabled=YES;_refresh.enabled=YES;_statusHeading.stringValue=L(@"Driver ready");_status.stringValue=L(@"The adapter is ready. Checking for nearby networks…");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];if(_wakeFreshScan){_wakeRecoveryPending=YES;_wakeNextCheckAt=NSProcessInfo.processInfo.systemUptime;}else [self initialScanOrLoad];return;
  }
  if(statusResult){[self fail:L(@"Lost communication with the kext.")];return;}
+ if(_showTrafficRate.state==NSControlStateValueOn){[self sampleTrafficRateForStatus:status];[self updateStatusIcon];}
  if(!(status.flags&1u)){
   [self beginRecoveryWithHeading:L(@"Wi-Fi adapter inactive") message:L(@"The kext is loaded, but the adapter service is inactive. Attempting a safe recovery…")];
   return;
@@ -1077,7 +1217,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
   _session=NO;_secure=NO;_disconnecting=NO;_menuShowsConnected=NO;_connectedSSID=nil;
   _keysSubmitted=NO;_m4Sent=NO;_authorized=NO;_pendingLength=0;_pendingSSID=nil;_passwordForSave=nil;
   _pendingSwitchSSID=nil;_pendingSwitchPassword=nil;_supplicant.reset();AthSecurity::wipe(_pending,sizeof(_pending));[self clearRekeyState];
-  _scanInProgress=NO;_waitingForInitialScan=NO;_disconnect.enabled=NO;_connect.enabled=YES;_refresh.enabled=YES;_refresh.title=L(@"Scan");
+  _scanInProgress=NO;_scanCancelRequested=NO;_waitingForInitialScan=NO;_disconnect.enabled=NO;_connect.enabled=YES;_refresh.enabled=YES;_refresh.title=L(@"Scan");
   if(changed){_statusHeading.stringValue=L(@"Wi-Fi unavailable");_status.stringValue=L(@"Enable Wi-Fi and the network interface before scanning or connecting.");[self updateMenuProgress:_status.stringValue];[self rebuildStatusMenu];}
   return;
  }
@@ -1094,6 +1234,7 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  if(_disconnecting){
   if(status.flags&64)return;
   if(status.stage!=0){[self fail:L(@"Disconnect ended in an unexpected state. Check the diagnostics.")];return;}
+  NSLog(@"Ath10kConnectivity: [connection] disconnect-complete");
   NSData *switchSSID=_pendingSwitchSSID;const auto switchSecurity=_pendingSwitchSecurity;NSString *switchPassword=_pendingSwitchPassword;
   _pendingSwitchSSID=nil;_pendingSwitchPassword=nil;
   _session=NO;_disconnecting=NO;_secure=NO;_keysSubmitted=NO;_m4Sent=NO;_authorized=NO;
@@ -1194,7 +1335,8 @@ static NSImage *SavedWiFiIcon(double signal,BOOL connected){
  BOOL nowConnected=(status.flags&4)!=0;
  if(nowConnected!=_menuShowsConnected){
   _menuShowsConnected=nowConnected;
-  if(nowConnected){_signalDbm=INT32_MIN;_lastSignalQueryAt=0;}
+  if(nowConnected){_signalDbm=INT32_MIN;_lastSignalQueryAt=0;NSLog(@"Ath10kConnectivity: [connection] link-authorized");}
+  else{[self resetTrafficRate];NSLog(@"Ath10kConnectivity: [connection] link-down");}
   [self rebuildStatusMenu];
  }
  if(nowConnected&&!_disconnecting){

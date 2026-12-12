@@ -235,3 +235,12 @@
 
 "Wi-Fi unavailable" = "Wi-Fi 不可用";
 "Enable Wi-Fi and the network interface before scanning or connecting." = "请先启用 Wi-Fi 和网络接口，再扫描或连接。";
+
+"Download: %@" = "下载：%@";
+"Show Wi-Fi download speed in menu bar" = "在菜单栏显示 Wi-Fi 实时下行速度";
+"Cancel" = "取消";
+"Stopping…" = "停止中…";
+"Could not cancel scan (0x%x). Wait for it to finish." = "无法取消扫描（0x%x），请等待扫描结束。";
+"Waiting for the driver to finish cancelling the scan…" = "正在等待驱动完成扫描取消…";
+"Scan cancelled. Scan again to find nearby networks." = "扫描已取消。再次扫描可查找附近网络。";
+"Scan cancelled" = "扫描已取消";

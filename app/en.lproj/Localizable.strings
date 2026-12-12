@@ -235,3 +235,12 @@
 
 "Wi-Fi unavailable" = "Wi-Fi unavailable";
 "Enable Wi-Fi and the network interface before scanning or connecting." = "Enable Wi-Fi and the network interface before scanning or connecting.";
+
+"Download: %@" = "Download: %@";
+"Show Wi-Fi download speed in menu bar" = "Show Wi-Fi download speed in menu bar";
+"Cancel" = "Cancel";
+"Stopping…" = "Stopping…";
+"Could not cancel scan (0x%x). Wait for it to finish." = "Could not cancel scan (0x%x). Wait for it to finish.";
+"Waiting for the driver to finish cancelling the scan…" = "Waiting for the driver to finish cancelling the scan…";
+"Scan cancelled. Scan again to find nearby networks." = "Scan cancelled. Scan again to find nearby networks.";
+"Scan cancelled" = "Scan cancelled";

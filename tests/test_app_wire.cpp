@@ -45,6 +45,11 @@ int main(){
  info.version=2;assert(!AthApp::scanFailed(info));info.version=AthControl::version;
  for(uint8_t flags:{0,1,2,4,5,8,9}){info.data[108]=flags;assert(!AthApp::scanFailed(info));}
  info.data[108]=11;assert(AthApp::scanFailed(info));
+ for(uint8_t flags:{0,1,2,3,4,8,9,11}){info.data[108]=flags;assert(!AthApp::scanCancelled(info));}
+ for(uint8_t flags:{5,7,13,15}){info.data[108]=flags;assert(AthApp::scanCancelled(info));}
+ info.length=111;assert(!AthApp::scanCancelled(info));info.length=513;assert(!AthApp::scanCancelled(info));info.length=112;
+ info.version=2;assert(!AthApp::scanCancelled(info));info.version=AthControl::version;
+
  for(uint8_t c:{1,36,149,165})assert(AthApp::channelSupported(c,false) && AthApp::channelSupported(c,true));
  for(uint8_t c:{52,100,144})assert(!AthApp::channelSupported(c,false) && AthApp::channelSupported(c,true));
 }

@@ -16,13 +16,14 @@ using UInt32=uint32_t;
 using UInt64=uint64_t;
 TYPES
 python3 tests/extract-production.py "$work/driver_methods.inc"
-for test in app_wire rx_pipeline wmi_scan network_rx control connection fix085 regulatory recovery; do
+for test in app_wire traffic_rate rx_pipeline wmi_scan network_rx control connection fix085 regulatory recovery; do
     "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O1}" -Wall -Wextra -Werror -Wno-unused-function \
         -fsanitize=address,undefined -I"$work" -Isrc/kext "tests/test_$test.cpp" -o "$work/$test"
     ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 "$work/$test"
     echo "PASS $test (ASan/UBSan)"
 done
 python3 tests/test_app_localization.py
+python3 tests/test_v8_app_contract.py
 python3 -m unittest discover -s tests -p 'test_makefile_dependencies.py' -v
 python3 -m unittest discover -s tests -p 'test_logging_contract.py' -v
 python3 -m unittest discover -s tests -p 'test_scan_coverage_contract.py' -v
