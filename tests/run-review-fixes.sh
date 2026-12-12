@@ -24,6 +24,7 @@ for test in app_wire traffic_rate rx_pipeline wmi_scan network_rx control connec
 done
 python3 tests/test_app_localization.py
 python3 tests/test_v8_app_contract.py
+python3 tests/test_app_launcher_permissions.py
 python3 -m unittest discover -s tests -p 'test_makefile_dependencies.py' -v
 python3 -m unittest discover -s tests -p 'test_logging_contract.py' -v
 python3 -m unittest discover -s tests -p 'test_scan_coverage_contract.py' -v

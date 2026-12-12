@@ -244,3 +244,22 @@
 "Waiting for the driver to finish cancelling the scan…" = "正在等待驱动完成扫描取消…";
 "Scan cancelled. Scan again to find nearby networks." = "扫描已取消。再次扫描可查找附近网络。";
 "Scan cancelled" = "扫描已取消";
+"Wi-Fi control failed" = "Wi-Fi 开关操作失败";
+"Could not change the Ath10k Wi-Fi state (0x%x)." = "无法更改 Ath10k Wi-Fi 状态（0x%x）。";
+"Ath10k Wi-Fi disabled" = "Ath10k Wi-Fi 已关闭";
+"The Ath10k Wi-Fi control is off. Turn it on to scan or connect. The macOS network-interface state is unchanged." = "Ath10k Wi-Fi 控制已关闭。打开此开关后才能扫描或连接；macOS 网络接口状态不受影响。";
+"Ath10k Wi-Fi enabled" = "Ath10k Wi-Fi 已启用";
+"The Ath10k Wi-Fi control is on. The macOS network interface must also be enabled before scanning or connecting." = "Ath10k Wi-Fi 控制已启用。扫描或连接前，还必须启用 macOS 网络接口。";
+"Enable the macOS network interface before scanning or connecting." = "扫描或连接前，请先启用 macOS 网络接口。";
+"Wi-Fi: On" = "Wi-Fi：开";
+"Wi-Fi: Off" = "Wi-Fi：关";
+"Wi-Fi: Not Available" = "Wi-Fi：不可用";
+"Turn Wi-Fi Off" = "关闭 Wi-Fi";
+"Turn Wi-Fi On" = "打开 Wi-Fi";
+"Wi-Fi control unavailable" = "Wi-Fi 控制不可用";
+"Wi-Fi is Off" = "Wi-Fi 已关闭";
+"Turn Wi-Fi on to scan or connect." = "打开 Wi-Fi 后才能扫描或连接。";
+"Wi-Fi is off. Turn Wi-Fi on to scan or connect. The macOS network-interface state is unchanged." = "Wi-Fi 已关闭。打开 Wi-Fi 后才能扫描或连接；macOS 网络接口状态不受影响。";
+"Wi-Fi is on. The macOS network interface must also be enabled before scanning or connecting." = "Wi-Fi 已打开。扫描或连接前，还必须启用 macOS 网络接口。";
+
+"Automatic recovery restarted the adapter several times without success. Use Retry Wi-Fi in the menu bar to try again manually." = "自动恢复已多次重启适配器仍未成功。请使用菜单栏中的 Retry Wi-Fi 手动重试；频繁重启会碎片化驱动内存。";

@@ -244,3 +244,22 @@
 "Waiting for the driver to finish cancelling the scan…" = "Waiting for the driver to finish cancelling the scan…";
 "Scan cancelled. Scan again to find nearby networks." = "Scan cancelled. Scan again to find nearby networks.";
 "Scan cancelled" = "Scan cancelled";
+"Wi-Fi control failed" = "Wi-Fi control failed";
+"Could not change the Ath10k Wi-Fi state (0x%x)." = "Could not change the Ath10k Wi-Fi state (0x%x).";
+"Ath10k Wi-Fi disabled" = "Ath10k Wi-Fi disabled";
+"The Ath10k Wi-Fi control is off. Turn it on to scan or connect. The macOS network-interface state is unchanged." = "The Ath10k Wi-Fi control is off. Turn it on to scan or connect. The macOS network-interface state is unchanged.";
+"Ath10k Wi-Fi enabled" = "Ath10k Wi-Fi enabled";
+"The Ath10k Wi-Fi control is on. The macOS network interface must also be enabled before scanning or connecting." = "The Ath10k Wi-Fi control is on. The macOS network interface must also be enabled before scanning or connecting.";
+"Enable the macOS network interface before scanning or connecting." = "Enable the macOS network interface before scanning or connecting.";
+"Wi-Fi: On" = "Wi-Fi: On";
+"Wi-Fi: Off" = "Wi-Fi: Off";
+"Wi-Fi: Not Available" = "Wi-Fi: Not Available";
+"Turn Wi-Fi Off" = "Turn Wi-Fi Off";
+"Turn Wi-Fi On" = "Turn Wi-Fi On";
+"Wi-Fi control unavailable" = "Wi-Fi control unavailable";
+"Wi-Fi is Off" = "Wi-Fi is Off";
+"Turn Wi-Fi on to scan or connect." = "Turn Wi-Fi on to scan or connect.";
+"Wi-Fi is off. Turn Wi-Fi on to scan or connect. The macOS network-interface state is unchanged." = "Wi-Fi is off. Turn Wi-Fi on to scan or connect. The macOS network-interface state is unchanged.";
+"Wi-Fi is on. The macOS network interface must also be enabled before scanning or connecting." = "Wi-Fi is on. The macOS network interface must also be enabled before scanning or connecting.";
+
+"Automatic recovery restarted the adapter several times without success. Use Retry Wi-Fi in the menu bar to try again manually." = "Automatic recovery restarted the adapter several times without success. Use Retry Wi-Fi in the menu bar to try again manually.";

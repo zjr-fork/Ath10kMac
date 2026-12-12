@@ -30,3 +30,11 @@ Ran 4 tests in 0.004s
 OK
 Terminated
 No performance benchmark executed. Native App compilation and signing not available on Linux.
+
+
+V8.4 App compiler feedback fix (2026-12-12):
+- Removed unused `connecting` local from `updateStatusIcon`; kept -Werror enabled.
+- App localization: PASS 4/4.
+- V8 App contract: PASS 10/10 (includes regression guard for the unused local).
+- Version synchronization: PASS 3/3.
+- Native Cocoa build was not run in Linux environment; requires macOS recheck.

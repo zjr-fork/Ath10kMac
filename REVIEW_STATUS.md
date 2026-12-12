@@ -1,25 +1,53 @@
 # Ath10kMac 代码审查与修复台账
 
-基线：V3（2026-12-10）。本台账记录审查编号、代码修复及验证状态；代码修复不等于全部硬件验收。
+基线：V3（2026-12-10）。本台账记录审查编号、代码修复及验证状态；代码修复不等于全部硬件验收。当前 App 候选版已推进至 V8.5。
+
+## V8.5 开发（App only；按用户截图改为原生开关组件）
+
+- 将 V8.4 的文本状态/操作行替换为 AppKit `NSSwitch` 自定义菜单行：左侧 `Wi-Fi` 标签，右侧原生滑动开关；用户反馈内间距偏大后，行高从 44 pt 收紧至 33 pt（垂直余量约减半），左右边距及标签/开关间距由 14 pt 减半为 7 pt；使用系统 accent color 与原生 knob/track 外观。
+- 开关状态由匹配设备 Registry ID 的 `Ath10kWiFiEnabled` 属性初始化和刷新；点击仍调用 `AthControl::WiFiEnabled`，不操作 macOS 网络接口或其他 Wi-Fi 服务。
+- 切换前先关闭自定义菜单的 tracking，再执行现有控制请求并重建菜单，避免正在派发鼠标事件时移除承载 NSSwitch 的 NSMenuItem。禁用条件保留：驱动不可用、状态未知或唤醒恢复期间不能切换。
+- 为开关补充 VoiceOver label/value/help；关闭图标、缓存网络清理、扫描可用性、下行速度隐藏逻辑沿用 V8.4。
+- 根据用户的实际菜单截图，移除“已连接到 …”独立状态展示行；撤销自绘的专用分割线，保留“已保存网络”上方原有 `NSMenuItem.separatorItem` 完全不变；Wi-Fi 行标签左边缘与 NSSwitch 右边缘按该既有分割线端点对齐（历史初版使用 7 pt，后续先调整为 14 pt；当前最终左右 inset 为 12 pt）。
+- 根据后续截图与尺寸反馈，开关行左右 inset 最终调整为 12 pt（不改变既有原生分割线）；状态栏 Wi-Fi 图标由 16 pt 调回 14 pt，实时下行速度仍为 12 pt 等宽数字且无向下箭头；单位由 `KB/s`、`MB/s`、`GB/s` 缩写为 `K/s`、`M/s`、`G/s`，只改变显示文本，不改变十进制阈值和 RX 采样计算。
+- 根据用户首次扫描截图，修正“附近网络”标题可见字形的左边缘对齐：只将 `headingLabel` frame x 从 14 pt 微调到 11 pt，以抵消 NSTextField 标签约 3 pt 的字形左侧留白；保留现有原生 `NSMenuItem.separatorItem` 原样，不新增或移动分割线。新增对应 App 契约测试。
+- 按用户最新要求，状态栏 Wi-Fi SF Symbol 配置尺寸最终调整为 14 pt；显示实时下行速度时，文字使用 12 pt 等宽数字字体，并移除前置向下箭头。组合图像直接使用当前 Wi-Fi 图标的 NSImage 尺寸，20 pt 画布中垂直居中；单位缩写为 K/s、M/s、G/s，RX 采样和十进制阈值不变。
+- App BuildTag 更新为 `V8.5-app`；Kext、Firmware、SDK、Control ABI 1、产品版本 1.0.0 均不变。App 本地化 4/4、V8 App 契约 13/13、版本同步 3/3、启动权限 1/1 通过；本轮 21 项定向回归全部通过。macOS AppKit 原生构建及真实菜单像素对齐仍待目标 Mac 执行。详见 `REVIEW_V8_5_APP.md`。
+
+- 最新 V8.5 视觉修订：开关行左右 inset 12 pt；状态栏 Wi-Fi 图标 14 pt；下行速度文字 12 pt 等宽字体、无箭头；单位显示 K/s、M/s、G/s。只调整显示标签和图标字号，不改变 RX 计数、采样周期或十进制阈值。
+
+## V8.4 开发（App only；按用户要求对齐 macOS 原生 Wi-Fi 状态菜单）
+
+- 将 V8.3 设置窗口内的“启用 Ath10k Wi-Fi”复选框迁移至状态栏下拉菜单，采用原生 Wi-Fi 状态菜单模式：禁用状态行 `Wi-Fi: On/Off`、操作行 `Turn Wi-Fi Off/On`。
+- 状态栏图标在 Ath10k Wi-Fi 关闭时切换为 `wifi.slash`；未连接但 Wi-Fi 已打开时仍显示正常 Wi-Fi 图标。关闭时清除旧扫描列表，不显示陈旧网络供选择。
+- 仍使用现有 `AthControl::WiFiEnabled` ABI 与 `Ath10kWiFiEnabled` IORegistry 状态，不调用 CoreWLAN `setPower:`，不改变 macOS 网络接口或其他 Wi-Fi 服务。Kext、Firmware、SDK 与 ABI 不变。
+- 双语菜单文案和 App 契约测试已更新；BuildTag 为 `V8.4-app`。原生 macOS/Xcode 构建、菜单点击、图标切换与状态交叉验证待用户机器验收。详见 `REVIEW_V8_4_APP.md`。
+
+## V8.3 开发（App only；基于用户确认 V8.2 已构建并运行）
+
+- 新增独立“启用 Ath10k Wi-Fi”设置开关，使用已有 ABI 1 `WiFiEnabled` 操作；按设备 Registry ID 读取 `Ath10kWiFiEnabled` 属性显示驱动状态，不把 `NetworkEnabled` 的 macOS 接口状态误当作 Wi-Fi 用户开关。
+- 关闭时由 Kext 既有 `setNetworkEnabled(false,true)` 路径请求安全断开并取消扫描；打开时恢复用户意图，只有 macOS 网络接口也有效后 App 才继续扫描。没有改 Kext、Firmware 或 Control ABI。
+- 此开关反映当前 Kext 实例状态，不写入 App 偏好；Kext 实例重建后 `_wifiEnabled` 按现有代码默认启用。（V8.3 历史状态）该设置窗口复选框已在 V8.4 迁移为状态栏原生风格菜单操作。
+- App BuildTag 更新为 `V8.3-app`；详情见 `REVIEW_V8_3_APP.md`。
 
 ## V8.2 修正（App only）
 
 - 按用户要求移除状态栏上传速度，只显示 Wi-Fi 图标旁单行实时下行速度；设置文案同步为“显示 Wi-Fi 实时下行速度”。
-- 只采样 `Ath10kDataRxBytes`，不再读取 TX 字节计数；最小单位固定 KB/s，空闲显示 `0.0 KB/s`，不使用 B/s；较大值显示 MB/s/GB/s。
+- V8.2 历史实现当时只采样 `Ath10kDataRxBytes`，最小单位为 KB/s；当前 V8.5 显示层已将单位缩写为 K/s、M/s、G/s，底层 RX 采样不变。
 - 沿用原 `Ath10kShowTrafficRate` 偏好键，不改变用户原有开关状态；App BuildTag 更新为 V8.2-app。Kext、Firmware、Control ABI 不变。
-- 真机原生构建与状态栏显示待用户确认。见 [V8.2 App 修正记录](REVIEW_V8_2_APP.md)。
+- 用户已确认 V8.2 App 构建并运行成功；状态栏下行速度的具体刷新、偏好持久化和跨驱动实例行为仍需功能验收。见 [V8.2 App 修正记录](REVIEW_V8_2_APP.md)。
 
 ## V8.1 修正（App only）
 
 - 用户已确认 V8-app 部署，网速显示异常；V8.1 改为 Wi-Fi 图标右侧双行（上行在上、下行在下），从实际驱动 Status 控制采样，按打开 UserClient 时记录的设备 Registry ID 获取计数；增加 `[traffic]` 诊断。具体真机根因及显示验收仍待确认。
 - 不更改 Kext、Firmware 或 Control ABI；其他剩余任务及不再安排性能测试的决定保持不变。见 [V8.1 修正记录](REVIEW_V8_1_APP.md)。
 
-## 当前进度快照（2026-12-12，V8 App / V7 Kext）
+## 当前进度快照（2026-12-12，V8.5 App / V7 Kext）
 
 - 用户明确取消后续网络性能测试；不再安排 iperf3、CDN 下载速度、VHT 对照、TX Ring/HTT Completion 或 RX Reorder 性能优化。11 未完成且不在当前范围。历史测试结果保留。30 分钟以上睡眠及后续重复睡眠暂缓。
 - V7 真机功能验收 15/34（44.1%，沿用历史口径）；正式代码审查修复仍 21/23（91.3%）。三种扫描模式、DFS 部分被动扫描、en2 down/up、手动断开重连及首次短睡眠功能通过；第二轮恢复亦成功。原有未验证边界保留。
-- V8/V8.1/V8.2 App 源码：网络列表取消加密类型后缀、实时下行速度单行显示（只采样 RX，最小 KB/s）、扫描取消入口和拒绝部分结果自动连接、App 连接/Restart/Keychain 返回码日志、文档同步。网速开关不是独立 Wi-Fi 电源控制，24 仍待开发。
-- V8 Host：10 个 C++ ASan/UBSan 专项目标通过，App 本地化及 V8 静态契约各 4/4；Python 59/60，唯一错误为 18 原 Workflow 缺失。macOS 原生 App 构建及真机验收待完成，28 Keychain 根因待实际返回码。详见 [REVIEW_V8_APP.md](REVIEW_V8_APP.md) 和 REVIEW_V8_TEST_RESULTS.txt。
+- V8/V8.1/V8.2/V8.3/V8.4/V8.5 App 源码：网络列表取消加密类型后缀、实时下行速度单行显示（只采样 RX，当前单位 K/s、M/s、G/s）、扫描取消入口、连接/Restart/Keychain 诊断，以及 Ath10k Wi-Fi 原生风格状态菜单开关；V8.5 已将文本操作行替换为 `NSSwitch` 开关组件，移除连接状态展示行，并完成 Wi-Fi 行与“已保存网络”上方既有原生分割线的对齐；最新左右 inset 为 12 pt，状态栏图标 14 pt、下行文字 12 pt，单位使用 K/s、M/s、G/s。V8.5 最新 UI 修订仍需目标 Mac 原生构建和实际显示验收。
+- V8 Host：10 个 C++ ASan/UBSan 目标均有独立通过记录；本轮重跑 `control`、`wmi_scan`、`recovery`、`fix085`、`regulatory` 通过。`run-review-fixes.sh` 单次完整回归受执行时间限制未完成。此前 Python 全量 69 项中 68 项通过，唯一错误是源码包缺失 `.github/workflows/ath10kmac-release.yml`；本轮新增分割线对齐契约后未重跑全量套件，未伪造 Workflow。App 本地化 4/4、V8.5 App 契约 15/15、版本同步 3/3、启动脚本权限 1/1 通过；流量采样 C++ ASan/UBSan 专项通过。V8.2 原生构建已由用户确认成功；V8.5 仍需原生构建，Keychain 根因仍待实际返回码。详见 REVIEW_V8_APP.md、REVIEW_V8_3_APP.md、REVIEW_V8_4_APP.md、REVIEW_V8_5_APP.md 和 REVIEW_V8_TEST_RESULTS.txt。
 - V8 保持 Kext、Firmware、SDK、ABI 1、版本及 BootFix-B.3b 不变；源码包不包含旧 build 产物。
 
 ## 历史进度快照（2026-12-11，V7）
@@ -231,3 +259,14 @@ Restart 专用属性 `Ath10kRestartTerminationFailed`、`Ath10kRestartTerminatio
 2. 真机扫描后检查新增 `Ath10kWMIScan*Coverage*` 属性，分别验证 initial-fast、connected-fast、manual-full；覆盖率表示 firmware 上报的计划信道访问事件，不等同于发现 AP 数量。
 3. 继续确认 en1/en2 与 Ath10k 的真实映射，完成 LAN 双向 iperf3 和中国大陆 CDN 重复测速。
 4. 问题 18 等待真实原始 Workflow；问题 11 继续暂缓。V7 代码修复 21/23（91.3%），不代表最终发布验收完成。
+
+
+Latest App layout follow-up: align Wi-Fi label leading edge and NSSwitch trailing edge to the existing native separator using a 12 pt horizontal inset. Separator item, row height, and switch size are unchanged. Awaiting macOS native visual confirmation.
+
+
+## V8.5 状态栏点击区域收窄（最新）
+
+- 针对实时下行速度开启时状态栏项目左右可点击空白过宽的问题，将 `_statusItem.length` 从 `display.size.width + 8` 调整为 `display.size.width`，取消额外 8 pt 的状态栏分配宽度。
+- 该改动只收窄状态栏项目的分配/点击区域；不改变 14 pt Wi-Fi 图标、12 pt 速度文字、K/s/M/s/G/s 单位、组合图片内容及 RX 采样逻辑。
+- 关闭速度显示时仍使用 `NSSquareStatusItemLength`，不改变纯 Wi-Fi 图标模式的方形 hit target。
+- 定向回归：App 契约 16/16、本地化 4/4、版本同步 3/3、启动脚本权限 1/1，合计 24/24 通过。目标 macOS 原生构建及点击区域实测仍待验收。
